@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
-arboard = "3.7.0"
+arboard = { version = "3.7.0", default-features = false }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6.8", features = ["derive"] }
 cliclack = "0.5.7"
@@ -17,7 +17,7 @@ nucleo-matcher = "0.3"
 open = "5.4.5"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rand = "0.10"
-ratatui = "0.30.2"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1.53", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
@@ -25,4 +25,33 @@ tui-input = "0.15"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 ureq = { version = "3.5.2", features = ["json"] }
-whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "7e5c198e1a25ea405faa7a69a47bc727ea15484c" }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "7e5c198e1a25ea405faa7a69a47bc727ea15484c", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "tokio-native", "ureq-client"] }
+
+# macOS ships system libsqlite3; bundle SQLite only on Linux/Windows so macOS
+# skips compiling the 250k-line sqlite3.c amalgamation from source.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "7e5c198e1a25ea405faa7a69a47bc727ea15484c", default-features = false, features = ["sqlite-storage-bundled"] }
+
+[profile.release]
+opt-level = 2
+codegen-units = 256
+strip = "symbols"
+
+# `waproto` (~20 MB of generated protobuf code) and the high-level WhatsApp
+# protocol/storage crates dominate LLVM compile time in `--release` with no
+# noticeable runtime benefit for a short-lived CLI. Crypto crates (`ring`,
+# `wacore-libsignal`, `wacore-noise`, etc.) and `vosh` itself stay optimized.
+[profile.release.package.waproto]
+opt-level = 0
+
+[profile.release.package.wacore]
+opt-level = 0
+
+[profile.release.package.whatsapp-rust]
+opt-level = 0
+
+[profile.release.package.whatsapp-rust-sqlite-storage]
+opt-level = 0
+
+[profile.release.package.diesel]
+opt-level = 0

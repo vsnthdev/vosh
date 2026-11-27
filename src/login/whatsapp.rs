@@ -733,6 +733,23 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn opens_sqlite_store_and_detects_unpaired_session() {
+        let dir = std::env::temp_dir().join(format!("vosh-wa-sqlite-{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("whatsapp.db");
+
+        let store = open_store(&db).await.expect("sqlite store should open");
+        assert!(
+            !has_stored_session(&store).await.unwrap(),
+            "fresh database should not report an authenticated session"
+        );
+        drop(store);
+
+        remove_db_files(&db).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn decodes_percent_encoded_group_names() {
         assert_eq!(
