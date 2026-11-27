@@ -11,12 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-use tokio::sync::oneshot;
+use anyhow::{Context, Result, bail};
+use tokio::sync::{mpsc, oneshot};
+use whatsapp_rust::GroupOverview;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore::store::traits::DeviceStore;
-use whatsapp_rust::wacore::types::events::ConnectFailureReason;
+use whatsapp_rust::wacore::types::events::{ConnectFailureReason, ServerAck};
 
 mod server;
 
@@ -25,7 +26,13 @@ use server::QrServer;
 const APP_DIR_NAME: &str = "vosh";
 const DB_FILE_NAME: &str = "whatsapp.db";
 const EXISTING_SESSION_TIMEOUT: Duration = Duration::from_secs(20);
+const SEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+const SEND_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const STORE_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub struct SentGroupMessage {
+    pub group_name: String,
+}
 
 pub fn run() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -34,6 +41,236 @@ pub fn run() -> Result<()> {
         .context("failed to initialize async runtime for WhatsApp login")?;
 
     runtime.block_on(run_async())
+}
+
+/// sends a plain-text message to the joined WhatsApp group matching
+/// `target_group_name` using the persisted session, then flushes and closes the
+/// client cleanly.
+pub fn send_text_to_group(target_group_name: &str, text: &str) -> Result<SentGroupMessage> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to initialize async runtime for WhatsApp send")?;
+
+    runtime.block_on(send_text_to_group_async(target_group_name, text))
+}
+
+/// decodes `%XX` hex escapes (such as `%20`) in a group name for display or
+/// fallback matching against WhatsApp group subjects.
+pub fn decode_group_name(name: &str) -> String {
+    let bytes = name.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Some(hi) = hex_value(bytes[i + 1])
+            && let Some(lo) = hex_value(bytes[i + 2])
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+
+    String::from_utf8(decoded).unwrap_or_else(|_| name.to_string())
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn find_matching_group(groups: &[GroupOverview], target_name: &str) -> Option<(Jid, String)> {
+    let decoded = decode_group_name(target_name);
+
+    // prefer exact matches first (raw literal, then percent-decoded), then
+    // trimmed case-insensitive matches.
+    for candidate in [target_name, decoded.as_str()] {
+        if let Some(group) = groups
+            .iter()
+            .find(|group| group.subject.as_deref() == Some(candidate))
+        {
+            return Some((
+                group.id.clone(),
+                group
+                    .subject
+                    .clone()
+                    .unwrap_or_else(|| candidate.to_string()),
+            ));
+        }
+    }
+
+    let raw_norm = target_name.trim().to_lowercase();
+    let decoded_norm = decoded.trim().to_lowercase();
+    groups.iter().find_map(|group| {
+        let subject = group.subject.as_deref()?;
+        let subject_norm = subject.trim().to_lowercase();
+        (subject_norm == raw_norm || subject_norm == decoded_norm)
+            .then(|| (group.id.clone(), subject.to_string()))
+    })
+}
+
+async fn send_text_to_group_async(target_group_name: &str, text: &str) -> Result<SentGroupMessage> {
+    let path = db_path()?;
+    if !path.exists() {
+        bail!("you're not authenticated with WhatsApp, run `vosh login whatsapp` first");
+    }
+
+    let store = open_store(&path).await?;
+    if !has_stored_session(&store).await? {
+        bail!("you're not authenticated with WhatsApp, run `vosh login whatsapp` first");
+    }
+
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
+    let ready_tx = Arc::new(tokio::sync::Mutex::new(Some(ready_tx)));
+    let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<ServerAck>();
+
+    let tx_for_events = Arc::clone(&ready_tx);
+    let bot = Bot::builder()
+        .with_backend(store)
+        .skip_history_sync()
+        .on_event_for(
+            &[
+                EventKind::Connected,
+                EventKind::PairingQrCode,
+                EventKind::LoggedOut,
+                EventKind::ConnectFailure,
+                EventKind::ServerAck,
+            ],
+            move |event, _client| {
+                let ready_holder = Arc::clone(&tx_for_events);
+                let ack_tx = ack_tx.clone();
+                async move {
+                    match &*event {
+                        Event::Connected(_) => {
+                            if let Some(tx) = ready_holder.lock().await.take() {
+                                let _ = tx.send(Ok(()));
+                            }
+                        }
+                        Event::PairingQrCode(_) | Event::LoggedOut(_) => {
+                            if let Some(tx) = ready_holder.lock().await.take() {
+                                let _ = tx.send(Err(anyhow::anyhow!(
+                                    "your WhatsApp session expired, run `vosh login whatsapp` again"
+                                )));
+                            }
+                        }
+                        Event::ConnectFailure(failure) => {
+                            let error = match failure.reason {
+                                ConnectFailureReason::LoggedOut
+                                | ConnectFailureReason::UnknownLogout
+                                | ConnectFailureReason::ClientUnknown
+                                | ConnectFailureReason::NotFound => anyhow::anyhow!(
+                                    "your WhatsApp session expired, run `vosh login whatsapp` again"
+                                ),
+                                other => {
+                                    let detail = failure
+                                        .message
+                                        .as_deref()
+                                        .map(|m| format!("{other:?}: {m}"))
+                                        .unwrap_or_else(|| format!("{other:?}"));
+                                    anyhow::anyhow!("failed to connect to WhatsApp ({detail})")
+                                }
+                            };
+                            if let Some(tx) = ready_holder.lock().await.take() {
+                                let _ = tx.send(Err(error));
+                            }
+                        }
+                        Event::ServerAck(ack) => {
+                            let _ = ack_tx.send(ack.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            },
+        )
+        .build()
+        .await
+        .context("failed to initialize WhatsApp client")?;
+
+    let client = bot.client();
+    let store_release = client.store_release();
+    let mut handle = bot.spawn();
+    let mut handle_completed = false;
+
+    let connect_result = tokio::select! {
+        res = tokio::time::timeout(SEND_CONNECT_TIMEOUT, ready_rx) => {
+            match res {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(_)) => Err(anyhow::anyhow!("WhatsApp connection stopped unexpectedly")),
+                Err(_) => Err(anyhow::anyhow!("timed out connecting to WhatsApp")),
+            }
+        }
+        _ = &mut handle => {
+            handle_completed = true;
+            Err(anyhow::anyhow!("WhatsApp connection closed before connecting"))
+        }
+    };
+
+    let send_result = match connect_result {
+        Ok(()) => send_to_matched_group(&client, &mut ack_rx, target_group_name, text).await,
+        Err(error) => Err(error),
+    };
+
+    // release our client clone before shutting down so `store_release` can resolve.
+    drop(client);
+    shutdown_bot(handle, handle_completed, store_release).await;
+
+    send_result
+}
+
+async fn send_to_matched_group(
+    client: &Arc<Client>,
+    ack_rx: &mut mpsc::UnboundedReceiver<ServerAck>,
+    target_group_name: &str,
+    text: &str,
+) -> Result<SentGroupMessage> {
+    let groups = client
+        .groups()
+        .list_participating()
+        .await
+        .context("failed to list your joined WhatsApp groups")?;
+
+    let Some((group_jid, group_name)) = find_matching_group(&groups, target_group_name) else {
+        let decoded = decode_group_name(target_group_name);
+        bail!(
+            "WhatsApp group \"{decoded}\" was not found among your {} joined groups",
+            groups.len()
+        );
+    };
+
+    let sent = client
+        .send_text(group_jid, text)
+        .await
+        .with_context(|| format!("failed to send message to WhatsApp group \"{group_name}\""))?;
+
+    let sent_id = sent.message_id.as_str();
+    if let Ok(ack_result) = tokio::time::timeout(SEND_ACK_TIMEOUT, async {
+        while let Some(ack) = ack_rx.recv().await {
+            if ack.id == sent_id {
+                if let Some(error_code) = ack.error {
+                    return Err(anyhow::anyhow!(
+                        "WhatsApp rejected the message to \"{group_name}\" (error {error_code})"
+                    ));
+                }
+                return Ok(());
+            }
+        }
+        Ok(())
+    })
+    .await
+    {
+        ack_result?;
+    }
+
+    Ok(SentGroupMessage { group_name })
 }
 
 /// returns the persistent SQLite database path used to store the WhatsApp session.
@@ -494,5 +731,46 @@ mod tests {
         // calling again when files are already gone should succeed.
         remove_db_files(&db).unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decodes_percent_encoded_group_names() {
+        assert_eq!(
+            decode_group_name("INT:%20Introbot%20Tech%20Team"),
+            "INT: Introbot Tech Team"
+        );
+        assert_eq!(
+            decode_group_name("INT: Introbot Tech Team"),
+            "INT: Introbot Tech Team"
+        );
+        assert_eq!(decode_group_name("100% legit %ZZ"), "100% legit %ZZ");
+    }
+
+    fn overview(jid: &str, subject: Option<&str>) -> GroupOverview {
+        let mut metadata = whatsapp_rust::GroupMetadata::new(jid.parse().unwrap());
+        metadata.subject = subject.map(str::to_string);
+        GroupOverview::from(&metadata)
+    }
+
+    #[test]
+    fn matches_group_by_decoded_or_literal_name() {
+        let target = "INT:%20Introbot%20Tech%20Team";
+        let groups = vec![
+            overview("111@g.us", Some("Random Chat")),
+            overview("222@g.us", Some("INT: Introbot Tech Team")),
+        ];
+
+        let (jid, name) = find_matching_group(&groups, target).expect("should find decoded group");
+        assert_eq!(jid.to_string(), "222@g.us");
+        assert_eq!(name, "INT: Introbot Tech Team");
+
+        let literal_groups = vec![overview("333@g.us", Some("INT:%20Introbot%20Tech%20Team"))];
+        let (jid, name) =
+            find_matching_group(&literal_groups, target).expect("should find literal group");
+        assert_eq!(jid.to_string(), "333@g.us");
+        assert_eq!(name, "INT:%20Introbot%20Tech%20Team");
+
+        let other = vec![overview("444@g.us", Some("Another Group"))];
+        assert!(find_matching_group(&other, target).is_none());
     }
 }

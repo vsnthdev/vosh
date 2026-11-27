@@ -6,7 +6,9 @@ use clor::ClorExt;
 
 mod github;
 mod login;
+mod pulls;
 mod send;
+mod tui;
 
 /// A command line application.
 #[derive(Debug, Parser)]
@@ -20,7 +22,7 @@ struct Cli {
 enum Command {
     /// Log in to a service.
     Login(login::LoginArgs),
-    /// Send with vosh.
+    /// Pick one of your open GitHub pull requests and send its link to WhatsApp.
     Send,
 }
 

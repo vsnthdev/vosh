@@ -12,7 +12,6 @@ pub fn agent() -> ureq::Agent {
 }
 
 // reports whether an error chain contains an HTTP 401 Unauthorized response.
-#[allow(dead_code)]
 pub fn is_unauthorized(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         matches!(

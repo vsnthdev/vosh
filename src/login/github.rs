@@ -29,7 +29,6 @@ const ACCOUNT_NAME: &str = "github-token";
 const EXPIRY_SKEW_SECS: u64 = 60;
 
 pub struct Session {
-    #[allow(dead_code)]
     pub token: String,
     pub login: String,
 }
@@ -72,7 +71,6 @@ pub fn session() -> Result<Option<Session>> {
 
 // returns a stored access token, proactively refreshing it if it has expired
 // or is about to expire.
-#[allow(dead_code)]
 pub fn access_token() -> Result<Option<String>> {
     let Some(credentials) = stored_credentials()? else {
         return Ok(None);
@@ -94,7 +92,6 @@ pub fn access_token() -> Result<Option<String>> {
 // refreshes the stored credentials after an API request was rejected with 401.
 // if another process (or an earlier refresh) already replaced `rejected_token`,
 // returns the newer token instead of burning another refresh.
-#[allow(dead_code)]
 pub fn refresh_access_token(rejected_token: &str) -> Result<Option<String>> {
     let stored = stored_credentials()?;
     let agent = github::agent();
@@ -290,7 +287,6 @@ where
     Ok(None)
 }
 
-#[allow(dead_code)]
 fn resolve_refreshed_access_token<FRefresh>(
     stored: Option<StoredCredentials>,
     rejected_token: &str,

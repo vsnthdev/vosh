@@ -6,16 +6,23 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.104"
 arboard = "3.7.0"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6.8", features = ["derive"] }
 cliclack = "0.5.7"
 clor = "0.0.2"
+crossterm = "0.29"
 dirs = "6"
 keyring = "4.2.0"
+nucleo-matcher = "0.3"
 open = "5.4.5"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rand = "0.10"
+ratatui = "0.30.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1.53", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tui-input = "0.15"
+unicode-segmentation = "1"
+unicode-width = "0.2"
 ureq = { version = "3.5.2", features = ["json"] }
 whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "7e5c198e1a25ea405faa7a69a47bc727ea15484c" }
