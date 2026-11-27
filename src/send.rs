@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use crate::github;
 use crate::login::github as github_auth;
 use crate::login::whatsapp;
-use crate::pulls;
+use crate::pulls::{self, PullRequest};
 use crate::tui::{self, BrowseOutcome, LoadedPullRequests, SentPullRequest};
 
 const TARGET_WHATSAPP_GROUP: &str = "INT:%20Introbot%20Tech%20Team";
@@ -26,7 +26,8 @@ pub fn run() -> Result<()> {
     });
     let send: tui::SendFn = Arc::new(|pull_request| {
         let url = pull_request.url();
-        let sent = whatsapp::send_text_to_group(TARGET_WHATSAPP_GROUP, &url)?;
+        let message = format_review_message(pull_request);
+        let sent = whatsapp::send_text_to_group(TARGET_WHATSAPP_GROUP, &message)?;
         Ok(SentPullRequest {
             url,
             group_name: sent.group_name,
@@ -44,6 +45,14 @@ pub fn run() -> Result<()> {
         }
         BrowseOutcome::Failed(error) => Err(error),
     }
+}
+
+fn format_review_message(pull_request: &PullRequest) -> String {
+    format!(
+        "*REQUEST FOR PR REVIEW*\n\n*{}*\n\n{}",
+        pull_request.repository,
+        pull_request.url()
+    )
 }
 
 fn load_user_pull_requests() -> Result<LoadedPullRequests> {
@@ -103,6 +112,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_whatsapp_review_message_with_exact_five_line_template() {
+        let pr = PullRequest {
+            number: 11,
+            owner: "introbotai".to_string(),
+            repository: "surveys-page".to_string(),
+            title: "Added adaptive fullscreen views".to_string(),
+            author: "vsnthdev".to_string(),
+            updated: "2026-11-28 10:42".to_string(),
+        };
+
+        let message = format_review_message(&pr);
+        assert_eq!(
+            message,
+            "*REQUEST FOR PR REVIEW*\n\n*surveys-page*\n\nhttps://github.com/introbotai/surveys-page/pull/11"
+        );
+        assert_eq!(message.lines().collect::<Vec<_>>().len(), 5);
+    }
 
     #[test]
     fn retries_once_after_refreshing_on_401() {
