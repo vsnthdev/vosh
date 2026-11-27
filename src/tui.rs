@@ -1,11 +1,17 @@
-// full screen, fuzzy searchable pull request picker modeled after `zevl`.
+// full screen, fuzzy searchable pull request & WhatsApp reviewer picker modeled
+// after `zevl`.
 //
-// starts with a centered loader while fetching the logged-in user's open pull
-// requests, then displays the searchable table. pressing `enter` or clicking a
-// row sends that pull request's GitHub URL to the configured WhatsApp group
-// (showing a centered loader while sending) and exits.
+// 1. Starts with a centered loader while fetching the logged-in user's open PRs.
+// 2. Shows the PR table where `space` / click toggles multiple PRs and `enter`
+//    advances to picking WhatsApp group members to `@mention`.
+// 3. Loads the tech group's WhatsApp members (pre-selecting default reviewers),
+//    lets the user toggle multiple members with `space` / click, and sends on
+//    `enter`.
+// 4. After sending, returns to the PR list (without quitting) and displays a
+//    confirmation notice in the footer until the user exits with `esc`/`ctrl+c`.
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -33,6 +39,7 @@ use tui_input::backend::crossterm::EventHandler;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::login::whatsapp::GroupMember;
 use crate::pulls::PullRequest;
 
 /// columns the table renders between adjacent columns.
@@ -41,6 +48,8 @@ const SPACING: usize = 2;
 const SPACES: &str = "  ";
 /// width reserved in front of every row for the selection marker.
 const MARKER_WIDTH: usize = 2;
+/// width of the `[✓]` / `[ ]` selection checkbox column.
+const CHECKBOX_WIDTH: usize = 3;
 /// narrowest content window that still reads as a table before the browser
 /// gives up on the terminal width.
 const MIN_BUDGET: usize = 10;
@@ -54,11 +63,11 @@ const REFRESH_TICK: Duration = Duration::from_millis(120);
 
 /// blue used for borders, headers, and key hints.
 const ACCENT: Color = Color::Rgb(137, 180, 250);
-/// mauve used for the account scope in the search title.
+/// mauve used for the account/group scope in titles.
 const SCOPE: Color = Color::Rgb(203, 166, 247);
-/// green used for pull request counts and successful notices.
+/// green used for counts, checkmarks, and successful notices.
 const SUCCESS: Color = Color::Rgb(166, 227, 161);
-/// yellow used for filtered counts, spinners, and the quit key.
+/// yellow used for filtered counts, spinners, selection counts, and quit keys.
 const WARNING: Color = Color::Rgb(249, 226, 175);
 /// red used for error notices.
 const ERROR: Color = Color::Rgb(243, 139, 168);
@@ -72,45 +81,68 @@ const SELECTION_FG: Color = Color::Rgb(205, 214, 244);
 /// reveal it clear of the scrollbar and the right border.
 const TRAILING_PADDING: usize = 2;
 
+type PrKey = (String, String, u64);
+
+fn pr_key(pr: &PullRequest) -> PrKey {
+    (pr.owner.clone(), pr.repository.clone(), pr.number)
+}
+
 /// initial load result containing the authenticated GitHub user and their open PRs.
 pub struct LoadedPullRequests {
     pub login: String,
     pub pull_requests: Vec<PullRequest>,
 }
 
-/// confirmation returned after sending a selected pull request link to WhatsApp.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SentPullRequest {
-    pub url: String,
+/// resolved WhatsApp group name and member list loaded before the member picker.
+pub struct LoadedGroup {
     pub group_name: String,
+    pub members: Vec<GroupMember>,
+}
+
+/// confirmation returned after sending one or more pull requests to WhatsApp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentBatch {
+    pub references: Vec<String>,
+    pub urls: Vec<String>,
+    pub group_name: String,
+    pub mentioned_names: Vec<String>,
 }
 
 /// final outcome of the `vosh send` TUI session.
 #[derive(Debug)]
 pub enum BrowseOutcome {
-    Sent(SentPullRequest),
-    Cancelled,
+    Done(Vec<SentBatch>),
     Failed(anyhow::Error),
 }
 
 /// loads the logged-in user and their open pull requests on startup.
-pub type LoadFn = Arc<dyn Fn() -> Result<LoadedPullRequests> + Send + Sync>;
+pub type LoadPrsFn = Arc<dyn Fn() -> Result<LoadedPullRequests> + Send + Sync>;
 
 /// re-fetches the logged-in user's open pull requests when pressing `R`.
-pub type RefreshFn = Arc<dyn Fn(&str) -> Result<Vec<PullRequest>> + Send + Sync>;
+pub type RefreshPrsFn = Arc<dyn Fn(&str) -> Result<Vec<PullRequest>> + Send + Sync>;
 
-/// sends the selected pull request link to WhatsApp.
-pub type SendFn = Arc<dyn Fn(&PullRequest) -> Result<SentPullRequest> + Send + Sync>;
+/// connects to WhatsApp and loads the tech group's member list.
+pub type LoadMembersFn = Arc<dyn Fn() -> Result<LoadedGroup> + Send + Sync>;
 
-/// runs the full-screen pull request picker with a centered startup loader and
-/// click/enter-to-send WhatsApp delivery.
+/// sends the selected pull requests to WhatsApp mentioning the selected members.
+pub type SendBatchFn =
+    Arc<dyn Fn(&[PullRequest], &[GroupMember]) -> Result<SentBatch> + Send + Sync>;
+
+/// runs the full-screen pull request & WhatsApp reviewer picker.
 pub fn run_send_picker(
     target_group_label: &str,
-    load: LoadFn,
-    refresh: RefreshFn,
-    send: SendFn,
+    load_prs: LoadPrsFn,
+    refresh_prs: RefreshPrsFn,
+    load_members: LoadMembersFn,
+    send_batch: SendBatchFn,
 ) -> Result<BrowseOutcome> {
-    let mut app = App::new_loading(target_group_label, load, refresh, send);
+    let mut app = App::new_loading(
+        target_group_label,
+        load_prs,
+        refresh_prs,
+        load_members,
+        send_batch,
+    );
     ratatui::run(|terminal| {
         let _mouse = MouseCaptureGuard::enable()?;
         app.run(terminal)
@@ -140,21 +172,144 @@ enum Action {
     Exit(BrowseOutcome),
 }
 
-/// a transient message shown at the end of the help line.
+/// a transient message shown at the start of the PR footer help line.
 #[derive(Debug, PartialEq, Eq)]
 enum Notice {
-    /// the last refresh failed.
+    Sent(String),
     Error(String),
 }
 
+struct MemberPickerState {
+    pending_prs: Vec<PullRequest>,
+    input: Input,
+    matched: Vec<usize>,
+    selected_members: HashSet<usize>,
+    table_state: TableState,
+    viewport: usize,
+    data_area: Rect,
+    name_width: usize,
+    phone_width: usize,
+}
+
+impl MemberPickerState {
+    fn new(pending_prs: Vec<PullRequest>, members: &[GroupMember]) -> Self {
+        let matched = (0..members.len()).collect::<Vec<_>>();
+        let selected_members = members
+            .iter()
+            .enumerate()
+            .filter_map(|(index, member)| member.default_selected.then_some(index))
+            .collect();
+        let cursor = (!matched.is_empty()).then_some(0);
+
+        let name_width = members
+            .iter()
+            .map(|member| UnicodeWidthStr::width(member.display_name.as_str()))
+            .max()
+            .unwrap_or(0)
+            .max("NAME".len());
+        let phone_width = members
+            .iter()
+            .map(|member| {
+                member
+                    .phone
+                    .as_deref()
+                    .map(UnicodeWidthStr::width)
+                    .unwrap_or(1)
+            })
+            .max()
+            .unwrap_or(1)
+            .max("PHONE".len());
+
+        Self {
+            pending_prs,
+            input: Input::default(),
+            matched,
+            selected_members,
+            table_state: TableState::default().with_selected(cursor),
+            viewport: 0,
+            data_area: Rect::default(),
+            name_width,
+            phone_width,
+        }
+    }
+
+    fn highlighted_member_index(&self) -> Option<usize> {
+        self.table_state
+            .selected()
+            .and_then(|position| self.matched.get(position))
+            .copied()
+    }
+
+    fn toggle_highlighted(&mut self) {
+        let Some(index) = self.highlighted_member_index() else {
+            return;
+        };
+        if !self.selected_members.remove(&index) {
+            self.selected_members.insert(index);
+        }
+    }
+
+    fn step(&mut self, delta: isize) {
+        if self.matched.is_empty() {
+            return;
+        }
+        let length = self.matched.len() as isize;
+        let current = self.table_state.selected().unwrap_or(0) as isize;
+        let next = (current + delta).rem_euclid(length);
+        self.table_state.select(Some(next as usize));
+    }
+
+    fn page(&mut self, delta: isize) {
+        if self.matched.is_empty() {
+            return;
+        }
+        let last = (self.matched.len() - 1) as isize;
+        let current = self.table_state.selected().unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, last) as usize;
+        self.table_state.select(Some(next));
+    }
+
+    fn requery(&mut self, members: &[GroupMember], matcher: &mut Matcher) {
+        let pattern = Pattern::parse(
+            self.input.value(),
+            CaseMatching::Smart,
+            Normalization::Smart,
+        );
+        let mut buffer = Vec::new();
+        let mut scored: Vec<(usize, u32)> = if pattern.atoms.is_empty() {
+            (0..members.len()).map(|index| (index, 0)).collect()
+        } else {
+            members
+                .iter()
+                .enumerate()
+                .filter_map(|(index, member)| {
+                    let label = member.search_label();
+                    let haystack = Utf32Str::new(&label, &mut buffer);
+                    pattern.score(haystack, matcher).map(|score| (index, score))
+                })
+                .collect()
+        };
+
+        scored.sort_by_key(|(_, score)| Reverse(*score));
+        self.matched = scored.into_iter().map(|(index, _)| index).collect();
+        self.table_state
+            .select((!self.matched.is_empty()).then_some(0));
+    }
+}
+
 enum Phase {
-    Loading {
+    LoadingPrs {
         receiver: Receiver<Result<LoadedPullRequests>>,
     },
-    Browsing,
+    BrowsingPrs,
+    LoadingMembers {
+        pending_prs: Vec<PullRequest>,
+        receiver: Receiver<Result<LoadedGroup>>,
+    },
+    SelectingMembers(Box<MemberPickerState>),
     Sending {
-        reference: String,
-        receiver: Receiver<Result<SentPullRequest>>,
+        summary: String,
+        receiver: Receiver<Result<SentBatch>>,
     },
 }
 
@@ -164,16 +319,17 @@ struct App {
     login: String,
     scope: String,
     pull_requests: Vec<PullRequest>,
+    selected_prs: HashSet<PrKey>,
     input: Input,
     matcher: Matcher,
     /// indices into `pull_requests` matching the current query, best first.
     matched: Vec<usize>,
     state: TableState,
-    /// rows the table could show during the last draw, used for paging.
+    /// rows the PR table could show during the last draw, used for paging.
     viewport: usize,
-    /// screen rectangle occupied by visible table data rows (excluding the header).
+    /// screen rectangle occupied by visible PR table data rows (excluding the header).
     table_data_area: Rect,
-    /// display columns of the table hidden on the left by horizontal panning.
+    /// display columns of the PR table hidden on the left by horizontal panning.
     offset: usize,
     /// the largest `offset` that still reveals content, from the last draw.
     max_offset: usize,
@@ -182,36 +338,44 @@ struct App {
     author_width: usize,
     title_width: usize,
     updated_width: usize,
+    /// cached tech group name & members once loaded on the first send.
+    loaded_group: Option<LoadedGroup>,
     /// repeats the pull request fetch when the user presses `R`.
-    fetch: RefreshFn,
-    /// sends the selected pull request link to WhatsApp.
-    send: SendFn,
-    /// the in-flight re-fetch, until its result lands.
+    fetch_prs: RefreshPrsFn,
+    /// loads WhatsApp tech group members on demand.
+    load_members: LoadMembersFn,
+    /// sends selected pull requests + selected member mentions to WhatsApp.
+    send_batch: SendBatchFn,
+    /// the in-flight PR re-fetch, until its result lands.
     refresh: Option<Receiver<Result<Vec<PullRequest>>>>,
-    /// frame counter for the centered loader and refresh spinner.
+    /// frame counter for centered loaders and the refresh spinner.
     spinner: usize,
-    /// a transient message about the last refresh, shown in the help line.
+    /// transient status shown in the PR footer.
     notice: Option<Notice>,
+    /// every batch sent during this CLI session.
+    sent_batches: Vec<SentBatch>,
 }
 
 impl App {
     fn new_loading(
         target_group_label: &str,
-        load: LoadFn,
-        refresh: RefreshFn,
-        send: SendFn,
+        load_prs: LoadPrsFn,
+        refresh_prs: RefreshPrsFn,
+        load_members: LoadMembersFn,
+        send_batch: SendBatchFn,
     ) -> Self {
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let _ = sender.send(load());
+            let _ = sender.send(load_prs());
         });
 
         Self {
-            phase: Phase::Loading { receiver },
+            phase: Phase::LoadingPrs { receiver },
             target_group_label: target_group_label.to_string(),
             login: String::new(),
             scope: String::new(),
             pull_requests: Vec::new(),
+            selected_prs: HashSet::new(),
             input: Input::default(),
             matcher: Matcher::new(Config::DEFAULT),
             matched: Vec::new(),
@@ -225,11 +389,14 @@ impl App {
             author_width: "AUTHOR".len(),
             title_width: "TITLE".len(),
             updated_width: "UPDATED".len(),
-            fetch: refresh,
-            send,
+            loaded_group: None,
+            fetch_prs: refresh_prs,
+            load_members,
+            send_batch,
             refresh: None,
             spinner: 0,
             notice: None,
+            sent_batches: Vec::new(),
         }
     }
 
@@ -238,18 +405,20 @@ impl App {
         login: &str,
         target_group_label: &str,
         pull_requests: Vec<PullRequest>,
-        refresh: RefreshFn,
-        send: SendFn,
+        refresh_prs: RefreshPrsFn,
+        load_members: LoadMembersFn,
+        send_batch: SendBatchFn,
     ) -> Self {
         let matched = (0..pull_requests.len()).collect::<Vec<_>>();
         let selected = (!matched.is_empty()).then_some(0);
 
         let mut app = Self {
-            phase: Phase::Browsing,
+            phase: Phase::BrowsingPrs,
             target_group_label: target_group_label.to_string(),
             login: login.to_string(),
             scope: format!("@{login}"),
             pull_requests,
+            selected_prs: HashSet::new(),
             input: Input::default(),
             matcher: Matcher::new(Config::DEFAULT),
             matched,
@@ -263,17 +432,20 @@ impl App {
             author_width: 0,
             title_width: 0,
             updated_width: 0,
-            fetch: refresh,
-            send,
+            loaded_group: None,
+            fetch_prs: refresh_prs,
+            load_members,
+            send_batch,
             refresh: None,
             spinner: 0,
             notice: None,
+            sent_batches: Vec::new(),
         };
         app.compute_widths();
         app
     }
 
-    /// sizes the fixed columns to their content, never narrower than their
+    /// sizes the fixed PR columns to their content, never narrower than their
     /// headers.
     fn compute_widths(&mut self) {
         self.number_width = self
@@ -313,7 +485,17 @@ impl App {
     }
 
     fn needs_animation_tick(&self) -> bool {
-        !matches!(self.phase, Phase::Browsing) || self.refresh.is_some()
+        matches!(
+            self.phase,
+            Phase::LoadingPrs { .. } | Phase::LoadingMembers { .. } | Phase::Sending { .. }
+        ) || self.refresh.is_some()
+    }
+
+    fn active_group_label(&self) -> &str {
+        self.loaded_group
+            .as_ref()
+            .map(|g| g.group_name.as_str())
+            .unwrap_or(&self.target_group_label)
     }
 
     fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<BrowseOutcome> {
@@ -343,14 +525,14 @@ impl App {
 
     fn poll_background(&mut self) -> Action {
         match &self.phase {
-            Phase::Loading { receiver } => match receiver.try_recv() {
+            Phase::LoadingPrs { receiver } => match receiver.try_recv() {
                 Ok(Ok(loaded)) => {
                     self.login = loaded.login.clone();
                     self.scope = format!("@{}", loaded.login);
                     self.pull_requests = loaded.pull_requests;
                     self.compute_widths();
                     self.requery();
-                    self.phase = Phase::Browsing;
+                    self.phase = Phase::BrowsingPrs;
                     Action::Continue
                 }
                 Ok(Err(error)) => Action::Exit(BrowseOutcome::Failed(error)),
@@ -359,16 +541,61 @@ impl App {
                 )),
                 Err(TryRecvError::Empty) => Action::Continue,
             },
-            Phase::Browsing => {
+            Phase::BrowsingPrs => {
                 self.check_refresh();
                 Action::Continue
             }
+            Phase::LoadingMembers { receiver, .. } => match receiver.try_recv() {
+                Ok(Ok(group)) => {
+                    let pending_prs = match std::mem::replace(&mut self.phase, Phase::BrowsingPrs) {
+                        Phase::LoadingMembers { pending_prs, .. } => pending_prs,
+                        _ => Vec::new(),
+                    };
+                    let picker = MemberPickerState::new(pending_prs, &group.members);
+                    self.loaded_group = Some(group);
+                    self.phase = Phase::SelectingMembers(Box::new(picker));
+                    Action::Continue
+                }
+                Ok(Err(error)) => {
+                    self.notice = Some(Notice::Error(format!("{error:#}")));
+                    self.phase = Phase::BrowsingPrs;
+                    Action::Continue
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.notice = Some(Notice::Error(
+                        "failed to load WhatsApp group members".to_string(),
+                    ));
+                    self.phase = Phase::BrowsingPrs;
+                    Action::Continue
+                }
+                Err(TryRecvError::Empty) => Action::Continue,
+            },
+            Phase::SelectingMembers(_) => Action::Continue,
             Phase::Sending { receiver, .. } => match receiver.try_recv() {
-                Ok(Ok(sent)) => Action::Exit(BrowseOutcome::Sent(sent)),
-                Ok(Err(error)) => Action::Exit(BrowseOutcome::Failed(error)),
-                Err(TryRecvError::Disconnected) => Action::Exit(BrowseOutcome::Failed(
-                    anyhow::anyhow!("failed to send pull request to WhatsApp"),
-                )),
+                Ok(Ok(batch)) => {
+                    let notice_text = format_sent_notice(&batch);
+                    self.sent_batches.push(batch);
+                    self.selected_prs.clear();
+                    self.notice = Some(Notice::Sent(notice_text));
+                    self.phase = Phase::BrowsingPrs;
+                    Action::Continue
+                }
+                Ok(Err(error)) => {
+                    // drop cached group session in case the connection closed so
+                    // the next send attempt reconnects cleanly.
+                    self.loaded_group = None;
+                    self.notice = Some(Notice::Error(format!("send failed: {error:#}")));
+                    self.phase = Phase::BrowsingPrs;
+                    Action::Continue
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.loaded_group = None;
+                    self.notice = Some(Notice::Error(
+                        "send failed: WhatsApp worker exited unexpectedly".to_string(),
+                    ));
+                    self.phase = Phase::BrowsingPrs;
+                    Action::Continue
+                }
                 Err(TryRecvError::Empty) => Action::Continue,
             },
         }
@@ -376,25 +603,46 @@ impl App {
 
     fn handle_event(&mut self, event: &Event) -> Action {
         match &self.phase {
-            Phase::Loading { .. } | Phase::Sending { .. } => {
-                if let Event::Key(key) = event
-                    && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
-                    && (key.code == KeyCode::Esc
-                        || (key.code == KeyCode::Char('c')
-                            && key.modifiers.contains(KeyModifiers::CONTROL)))
-                {
-                    return Action::Exit(BrowseOutcome::Cancelled);
+            Phase::LoadingPrs { .. } => {
+                if is_cancel_key(event) {
+                    return Action::Exit(BrowseOutcome::Done(self.sent_batches.clone()));
                 }
                 Action::Continue
             }
-            Phase::Browsing => self.handle_browsing_event(event),
+            Phase::LoadingMembers { .. } => {
+                if let Event::Key(key) = event
+                    && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+                {
+                    if key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        return Action::Exit(BrowseOutcome::Done(self.sent_batches.clone()));
+                    }
+                    if key.code == KeyCode::Esc {
+                        self.phase = Phase::BrowsingPrs;
+                    }
+                }
+                Action::Continue
+            }
+            Phase::Sending { .. } => {
+                if let Event::Key(key) = event
+                    && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+                    && key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    return Action::Exit(BrowseOutcome::Done(self.sent_batches.clone()));
+                }
+                Action::Continue
+            }
+            Phase::BrowsingPrs => self.handle_browsing_event(event),
+            Phase::SelectingMembers(_) => self.handle_member_picker_event(event),
         }
     }
 
     fn handle_browsing_event(&mut self, event: &Event) -> Action {
         match event {
             Event::Mouse(mouse) => {
-                self.handle_mouse(*mouse);
+                self.handle_pr_mouse(*mouse);
                 Action::Continue
             }
             Event::Key(key) => {
@@ -403,12 +651,16 @@ impl App {
                 }
 
                 match key.code {
-                    KeyCode::Esc => Action::Exit(BrowseOutcome::Cancelled),
+                    KeyCode::Esc => Action::Exit(BrowseOutcome::Done(self.sent_batches.clone())),
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        Action::Exit(BrowseOutcome::Cancelled)
+                        Action::Exit(BrowseOutcome::Done(self.sent_batches.clone()))
+                    }
+                    KeyCode::Char(' ') => {
+                        self.toggle_selected_pr();
+                        Action::Continue
                     }
                     KeyCode::Enter => {
-                        self.start_send_selected();
+                        self.begin_member_selection();
                         Action::Continue
                     }
                     KeyCode::Down => {
@@ -472,7 +724,7 @@ impl App {
         }
     }
 
-    fn handle_mouse(&mut self, mouse: MouseEvent) {
+    fn handle_pr_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
             MouseEventKind::ScrollUp => self.step(-1),
             MouseEventKind::ScrollDown => self.step(1),
@@ -491,10 +743,104 @@ impl App {
                 let position = self.state.offset() + row_in_viewport;
                 if position < self.matched.len() {
                     self.state.select(Some(position));
-                    self.start_send_selected();
+                    self.toggle_selected_pr();
                 }
             }
             _ => {}
+        }
+    }
+
+    fn handle_member_picker_event(&mut self, event: &Event) -> Action {
+        match event {
+            Event::Mouse(mouse) => {
+                if let Phase::SelectingMembers(picker) = &mut self.phase {
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => picker.step(-1),
+                        MouseEventKind::ScrollDown => picker.step(1),
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            let area = picker.data_area;
+                            if !picker.matched.is_empty()
+                                && area.height > 0
+                                && mouse.column >= area.x
+                                && mouse.column < area.x + area.width
+                                && mouse.row >= area.y
+                                && mouse.row < area.y + area.height
+                            {
+                                let row_in_viewport = (mouse.row - area.y) as usize;
+                                let position = picker.table_state.offset() + row_in_viewport;
+                                if position < picker.matched.len() {
+                                    picker.table_state.select(Some(position));
+                                    picker.toggle_highlighted();
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Action::Continue
+            }
+            Event::Key(key) => {
+                if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                    return Action::Continue;
+                }
+
+                match key.code {
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        Action::Exit(BrowseOutcome::Done(self.sent_batches.clone()))
+                    }
+                    KeyCode::Esc => {
+                        self.phase = Phase::BrowsingPrs;
+                        Action::Continue
+                    }
+                    KeyCode::Char(' ') => {
+                        if let Phase::SelectingMembers(picker) = &mut self.phase {
+                            picker.toggle_highlighted();
+                        }
+                        Action::Continue
+                    }
+                    KeyCode::Enter => {
+                        self.confirm_member_selection_and_send();
+                        Action::Continue
+                    }
+                    KeyCode::Down => {
+                        if let Phase::SelectingMembers(picker) = &mut self.phase {
+                            picker.step(1);
+                        }
+                        Action::Continue
+                    }
+                    KeyCode::Up => {
+                        if let Phase::SelectingMembers(picker) = &mut self.phase {
+                            picker.step(-1);
+                        }
+                        Action::Continue
+                    }
+                    KeyCode::PageDown => {
+                        if let Phase::SelectingMembers(picker) = &mut self.phase {
+                            let delta = picker.viewport.max(1) as isize;
+                            picker.page(delta);
+                        }
+                        Action::Continue
+                    }
+                    KeyCode::PageUp => {
+                        if let Phase::SelectingMembers(picker) = &mut self.phase {
+                            let delta = -(picker.viewport.max(1) as isize);
+                            picker.page(delta);
+                        }
+                        Action::Continue
+                    }
+                    _ => {
+                        if let Phase::SelectingMembers(picker) = &mut self.phase
+                            && let Some(changed) = picker.input.handle_event(event)
+                            && changed.value
+                            && let Some(group) = &self.loaded_group
+                        {
+                            picker.requery(&group.members, &mut self.matcher);
+                        }
+                        Action::Continue
+                    }
+                }
+            }
+            _ => Action::Continue,
         }
     }
 
@@ -506,8 +852,97 @@ impl App {
             .copied()
     }
 
-    /// moves the highlight by `delta` rows, wrapping around the ends so the
-    /// arrows cycle the list like a loop.
+    /// toggles checkbox selection on the currently highlighted PR.
+    fn toggle_selected_pr(&mut self) {
+        let Some(index) = self.selected_index() else {
+            return;
+        };
+        let key = pr_key(&self.pull_requests[index]);
+        if !self.selected_prs.remove(&key) {
+            self.selected_prs.insert(key);
+        }
+    }
+
+    /// collects the PRs to send: all checked PRs if any were toggled with
+    /// `space`, otherwise the single highlighted PR.
+    fn collect_prs_to_send(&self) -> Vec<PullRequest> {
+        if !self.selected_prs.is_empty() {
+            return self
+                .pull_requests
+                .iter()
+                .filter(|pr| self.selected_prs.contains(&pr_key(pr)))
+                .cloned()
+                .collect();
+        }
+        self.selected_index()
+            .map(|index| vec![self.pull_requests[index].clone()])
+            .unwrap_or_default()
+    }
+
+    /// opens the WhatsApp group member picker for the selected PR(s), loading
+    /// the group members on a background thread if not yet cached.
+    fn begin_member_selection(&mut self) {
+        let pending_prs = self.collect_prs_to_send();
+        if pending_prs.is_empty() {
+            return;
+        }
+
+        if let Some(group) = &self.loaded_group {
+            let picker = MemberPickerState::new(pending_prs, &group.members);
+            self.phase = Phase::SelectingMembers(Box::new(picker));
+            return;
+        }
+
+        let (sender, receiver) = mpsc::channel();
+        let load_members = Arc::clone(&self.load_members);
+        thread::spawn(move || {
+            let _ = sender.send(load_members());
+        });
+
+        self.spinner = 0;
+        self.notice = None;
+        self.phase = Phase::LoadingMembers {
+            pending_prs,
+            receiver,
+        };
+    }
+
+    /// confirms the member selection and sends the queued PR(s) on a background
+    /// thread while showing the centered sending loader.
+    fn confirm_member_selection_and_send(&mut self) {
+        let Some(group) = &self.loaded_group else {
+            self.phase = Phase::BrowsingPrs;
+            return;
+        };
+
+        let Phase::SelectingMembers(picker) =
+            std::mem::replace(&mut self.phase, Phase::BrowsingPrs)
+        else {
+            return;
+        };
+
+        let selected_members: Vec<GroupMember> = group
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| picker.selected_members.contains(index))
+            .map(|(_, member)| member.clone())
+            .collect();
+
+        let summary = format_sending_summary(&picker.pending_prs, &selected_members);
+        let pending_prs = picker.pending_prs;
+        let send_batch = Arc::clone(&self.send_batch);
+        let (sender, receiver) = mpsc::channel();
+
+        thread::spawn(move || {
+            let _ = sender.send(send_batch(&pending_prs, &selected_members));
+        });
+
+        self.spinner = 0;
+        self.phase = Phase::Sending { summary, receiver };
+    }
+
+    /// moves the PR highlight by `delta` rows, wrapping around the ends.
     fn step(&mut self, delta: isize) {
         if self.matched.is_empty() {
             return;
@@ -519,7 +954,7 @@ impl App {
         self.state.select(Some(next as usize));
     }
 
-    /// moves the highlight by `delta` rows without wrapping around, for paging.
+    /// moves the PR highlight by `delta` rows without wrapping around, for paging.
     fn page(&mut self, delta: isize) {
         if self.matched.is_empty() {
             return;
@@ -531,47 +966,22 @@ impl App {
         self.state.select(Some(next));
     }
 
-    /// scrolls the whole table `delta` display columns sideways, clamped to
-    /// the widest row on screen.
+    /// scrolls the whole PR table `delta` display columns sideways.
     fn pan(&mut self, delta: isize) {
         let next = (self.offset as isize + delta).clamp(0, self.max_offset as isize);
         self.offset = next as usize;
     }
 
-    /// starts sending the highlighted pull request link to WhatsApp on a
-    /// background thread and switches to the centered sending loader.
-    fn start_send_selected(&mut self) {
-        let Some(index) = self.selected_index() else {
-            return;
-        };
-
-        let pull_request = self.pull_requests[index].clone();
-        let reference = pull_request.reference();
-        let (sender, receiver) = mpsc::channel();
-        let send = Arc::clone(&self.send);
-        thread::spawn(move || {
-            let _ = sender.send(send(&pull_request));
-        });
-
-        self.spinner = 0;
-        self.phase = Phase::Sending {
-            reference,
-            receiver,
-        };
-    }
-
-    /// re-fetches the open pull requests on a background thread so browsing
-    /// stays responsive while GitHub is queried.
+    /// re-fetches the open pull requests on a background thread.
     fn start_refresh(&mut self) {
         if self.refresh.is_some() {
             return;
         }
 
         let (sender, receiver) = mpsc::channel();
-        let fetch = Arc::clone(&self.fetch);
+        let fetch = Arc::clone(&self.fetch_prs);
         let login = self.login.clone();
         thread::spawn(move || {
-            // a closed channel just means the browser already exited.
             let _ = sender.send(fetch(&login));
         });
 
@@ -601,10 +1011,12 @@ impl App {
         }
     }
 
-    /// swaps in freshly fetched pull requests, keeping the highlighted one
-    /// selected when it is still open.
+    /// swaps in freshly fetched pull requests, keeping still-open selections
+    /// and the highlighted PR intact.
     fn apply_refresh(&mut self, pull_requests: Vec<PullRequest>) {
         let previous = self.highlighted_marker();
+        let open_keys: HashSet<PrKey> = pull_requests.iter().map(pr_key).collect();
+        self.selected_prs.retain(|key| open_keys.contains(key));
 
         self.pull_requests = pull_requests;
         self.compute_widths();
@@ -622,8 +1034,6 @@ impl App {
         self.notice = None;
     }
 
-    /// `(number, repository)` of the highlighted pull request, used to find it
-    /// again after a refresh.
     fn highlighted_marker(&self) -> Option<(u64, String)> {
         self.selected_index().map(|index| {
             let pull_request = &self.pull_requests[index];
@@ -656,7 +1066,6 @@ impl App {
                 .collect()
         };
 
-        // the sort is stable, so equal scores keep the fetched recency order.
         scored.sort_by_key(|(_, score)| Reverse(*score));
 
         self.matched = scored.into_iter().map(|(index, _)| index).collect();
@@ -666,19 +1075,25 @@ impl App {
 
     fn draw(&mut self, frame: &mut Frame) {
         match &self.phase {
-            Phase::Loading { .. } => {
+            Phase::LoadingPrs { .. } => {
                 self.draw_centered_loader(
                     frame,
                     "Loading your open pull requests…",
                     "fetching open pull requests from GitHub",
+                    "cancel",
                 );
             }
-            Phase::Sending { reference, .. } => {
-                let heading = format!("Sending to {}…", self.target_group_label);
-                let subtitle = reference.clone();
-                self.draw_centered_loader(frame, &heading, &subtitle);
+            Phase::LoadingMembers { pending_prs, .. } => {
+                let heading = format!("Loading {} members…", self.target_group_label);
+                let subtitle = format_pr_count_label(pending_prs);
+                self.draw_centered_loader(frame, &heading, &subtitle, "back");
             }
-            Phase::Browsing => {
+            Phase::Sending { summary, .. } => {
+                let heading = format!("Sending to {}…", self.active_group_label());
+                let subtitle = summary.clone();
+                self.draw_centered_loader(frame, &heading, &subtitle, "quit");
+            }
+            Phase::BrowsingPrs => {
                 let [search_area, table_area, help_area] = Layout::vertical([
                     Constraint::Length(3),
                     Constraint::Min(3),
@@ -690,17 +1105,26 @@ impl App {
                 self.draw_table(frame, table_area);
                 self.draw_help(frame, help_area);
             }
+            Phase::SelectingMembers(_) => {
+                self.draw_member_picker(frame);
+            }
         }
     }
 
-    fn draw_centered_loader(&self, frame: &mut Frame, headline: &str, subtitle: &str) {
+    fn draw_centered_loader(
+        &self,
+        frame: &mut Frame,
+        headline: &str,
+        subtitle: &str,
+        esc_label: &str,
+    ) {
         let [body_area, help_area] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
 
         let spinner = SPINNER[self.spinner % SPINNER.len()];
         let headline_width = UnicodeWidthStr::width(headline) + 2;
         let subtitle_width = UnicodeWidthStr::width(subtitle);
-        let desired_width = (headline_width.max(subtitle_width) + 6).clamp(32, 72) as u16;
+        let desired_width = (headline_width.max(subtitle_width) + 6).clamp(36, 76) as u16;
         let card_width = desired_width.min(body_area.width);
         let card_height = 5u16.min(body_area.height);
 
@@ -746,13 +1170,13 @@ impl App {
         let help = Line::from(vec![
             Span::raw("  "),
             Span::styled("esc", Style::new().fg(WARNING).add_modifier(Modifier::BOLD)),
-            Span::styled(" cancel", Style::new().fg(MUTED)),
+            Span::styled(format!(" {esc_label}"), Style::new().fg(MUTED)),
         ]);
         frame.render_widget(Paragraph::new(help), help_area);
     }
 
     fn draw_search(&mut self, frame: &mut Frame, area: Rect) {
-        let title = Line::from(vec![
+        let mut title_spans = vec![
             Span::styled(
                 " vosh ",
                 Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
@@ -767,10 +1191,19 @@ impl App {
                 format!("{} open pull requests ", self.pull_requests.len()),
                 Style::new().fg(SUCCESS),
             ),
-        ]);
+        ];
+
+        if !self.selected_prs.is_empty() {
+            title_spans.push(Span::styled("· ", Style::new().fg(MUTED)));
+            title_spans.push(Span::styled(
+                format!("{} selected ", self.selected_prs.len()),
+                Style::new().fg(WARNING).add_modifier(Modifier::BOLD),
+            ));
+        }
+
         let block = Block::bordered()
             .border_style(Style::new().fg(ACCENT))
-            .title(title);
+            .title(Line::from(title_spans));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -782,7 +1215,7 @@ impl App {
         let scroll = self.input.visual_scroll(width);
 
         let line = if self.input.value().is_empty() {
-            Line::from("type to filter").fg(MUTED)
+            Line::from("type to filter · space toggles selection").fg(MUTED)
         } else {
             Line::from(self.input.value())
         };
@@ -827,8 +1260,6 @@ impl App {
             height: inner.height.saturating_sub(1),
         };
 
-        // the whole table pans: the viewport slides across the widest row and
-        // content is only ever cut at the terminal edges, never ellipsized.
         self.max_offset = self.fixed_width().saturating_sub(budget);
         self.offset = self.offset.min(self.max_offset);
 
@@ -839,11 +1270,19 @@ impl App {
             .matched
             .iter()
             .map(|index| {
-                Row::new([Cell::from(slice(
+                let checked = self
+                    .selected_prs
+                    .contains(&pr_key(&self.pull_requests[*index]));
+                let row = Row::new([Cell::from(slice(
                     &self.row_line(*index),
                     self.offset,
                     budget,
-                ))])
+                ))]);
+                if checked {
+                    row.style(Style::new().fg(SUCCESS))
+                } else {
+                    row
+                }
             })
             .collect::<Vec<_>>();
 
@@ -887,11 +1326,18 @@ impl App {
         let mut spans = vec![Span::raw("  ")];
 
         // the notice leads so it stays visible on narrow terminals.
-        if let Some(Notice::Error(message)) = &self.notice {
-            spans.push(Span::styled(
-                message.clone(),
-                Style::new().fg(ERROR).add_modifier(Modifier::BOLD),
-            ));
+        if let Some(notice) = &self.notice {
+            let (message, style) = match notice {
+                Notice::Sent(message) => (
+                    message.clone(),
+                    Style::new().fg(SUCCESS).add_modifier(Modifier::BOLD),
+                ),
+                Notice::Error(message) => (
+                    message.clone(),
+                    Style::new().fg(ERROR).add_modifier(Modifier::BOLD),
+                ),
+            };
+            spans.push(Span::styled(message, style));
             spans.push(Span::styled(" · ", Style::new().fg(MUTED)));
         }
 
@@ -901,8 +1347,8 @@ impl App {
         spans.extend([
             Span::styled("↑/↓", key),
             Span::styled(" move · ", hint),
-            Span::styled("pgup/pgdn", key),
-            Span::styled(" jump · ", hint),
+            Span::styled("space/click", key),
+            Span::styled(" toggle · ", hint),
         ]);
         if self.max_offset > 0 {
             spans.push(Span::styled("shift+←/→", key));
@@ -911,15 +1357,216 @@ impl App {
         spans.extend([
             Span::styled("R", key),
             Span::styled(" refresh · ", hint),
-            Span::styled("enter/click", key),
-            Span::styled(" send · ", hint),
+            Span::styled("enter", key),
+            Span::styled(" next · ", hint),
             Span::styled("esc", Style::new().fg(WARNING).add_modifier(Modifier::BOLD)),
             Span::styled(" quit", hint),
         ]);
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
-    /// the table block title, with a spinner while refreshing and arrows that
+    fn draw_member_picker(&mut self, frame: &mut Frame) {
+        let Some(group) = &self.loaded_group else {
+            return;
+        };
+        let Phase::SelectingMembers(picker) = &mut self.phase else {
+            return;
+        };
+
+        let [search_area, table_area, help_area] = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
+
+        // 1. Search & summary header.
+        let pr_label = format_pr_count_label(&picker.pending_prs);
+        let search_title = Line::from(vec![
+            Span::styled(
+                " vosh ",
+                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("· ", Style::new().fg(MUTED)),
+            Span::styled(
+                group.group_name.clone(),
+                Style::new().fg(SCOPE).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · ", Style::new().fg(MUTED)),
+            Span::styled(pr_label, Style::new().fg(MUTED)),
+            Span::styled(" · ", Style::new().fg(MUTED)),
+            Span::styled(
+                format!("{} selected ", picker.selected_members.len()),
+                Style::new().fg(SUCCESS).add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        let search_block = Block::bordered()
+            .border_style(Style::new().fg(ACCENT))
+            .title(search_title);
+        let search_inner = search_block.inner(search_area);
+        frame.render_widget(search_block, search_area);
+
+        if search_inner.width > 0 {
+            let width = search_inner.width.saturating_sub(1) as usize;
+            let scroll = picker.input.visual_scroll(width);
+            let line = if picker.input.value().is_empty() {
+                Line::from("type to filter members · space toggles selection").fg(MUTED)
+            } else {
+                Line::from(picker.input.value())
+            };
+            frame.render_widget(
+                Paragraph::new(line).scroll((0, scroll as u16)),
+                search_inner,
+            );
+            let cursor = picker.input.visual_cursor().max(scroll) - scroll;
+            frame.set_cursor_position((search_inner.x + cursor as u16, search_inner.y));
+        }
+
+        // 2. Members multi-select table.
+        let filtered = !picker.input.value().is_empty();
+        let table_title_label = if filtered {
+            format!(
+                " {} of {} members ",
+                picker.matched.len(),
+                group.members.len()
+            )
+        } else {
+            format!(
+                " {} members — select users to @mention ",
+                group.members.len()
+            )
+        };
+        let table_title = Line::from(Span::styled(
+            table_title_label,
+            Style::new().fg(if filtered { WARNING } else { SUCCESS }),
+        ));
+        let table_block = Block::bordered()
+            .border_style(Style::new().fg(ACCENT))
+            .title(table_title);
+        let inner = table_block.inner(table_area);
+        picker.viewport = inner.height.saturating_sub(1) as usize;
+
+        let scrollbar = picker.matched.len() > picker.viewport;
+        if inner.width < MIN_BUDGET as u16 || picker.matched.is_empty() {
+            picker.data_area = Rect::default();
+            let (message, color) = if inner.width < MIN_BUDGET as u16 {
+                ("too narrow", WARNING)
+            } else if picker.input.value().is_empty() {
+                ("no members found in this group", MUTED)
+            } else {
+                ("no members match your search", WARNING)
+            };
+            frame.render_widget(table_block, table_area);
+            frame.render_widget(
+                Paragraph::new(Line::from(message).fg(color)).centered(),
+                inner,
+            );
+        } else {
+            picker.data_area = Rect {
+                x: inner.x,
+                y: inner.y.saturating_add(1),
+                width: inner.width.saturating_sub(u16::from(scrollbar)),
+                height: inner.height.saturating_sub(1),
+            };
+
+            let header = Row::new([Cell::from("SEL"), Cell::from("NAME"), Cell::from("PHONE")])
+                .style(Style::new().fg(ACCENT).add_modifier(Modifier::BOLD));
+
+            let rows: Vec<Row> = picker
+                .matched
+                .iter()
+                .map(|index| {
+                    let member = &group.members[*index];
+                    let checked = picker.selected_members.contains(index);
+                    let check_cell = if checked {
+                        Cell::from(Span::styled(
+                            "[✓]",
+                            Style::new().fg(SUCCESS).add_modifier(Modifier::BOLD),
+                        ))
+                    } else {
+                        Cell::from(Span::styled("[ ]", Style::new().fg(MUTED)))
+                    };
+                    let name_cell = if checked {
+                        Cell::from(Span::styled(
+                            member.display_name.clone(),
+                            Style::new().fg(SUCCESS),
+                        ))
+                    } else {
+                        Cell::from(member.display_name.clone())
+                    };
+                    let phone_cell = Cell::from(Span::styled(
+                        member.phone.clone().unwrap_or_else(|| "—".to_string()),
+                        Style::new().fg(MUTED),
+                    ));
+                    Row::new([check_cell, name_cell, phone_cell])
+                })
+                .collect();
+
+            let widths = [
+                Constraint::Length(CHECKBOX_WIDTH as u16),
+                Constraint::Length(picker.name_width as u16),
+                Constraint::Min(picker.phone_width as u16),
+            ];
+            let table = Table::new(rows, widths)
+                .column_spacing(SPACING as u16)
+                .header(header)
+                .row_highlight_style(
+                    Style::new()
+                        .bg(SELECTION_BG)
+                        .fg(SELECTION_FG)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .highlight_symbol("▶ ")
+                .highlight_spacing(HighlightSpacing::Always)
+                .block(table_block);
+
+            frame.render_stateful_widget(table, table_area, &mut picker.table_state);
+
+            if scrollbar {
+                let scrollbar_area = Rect {
+                    x: inner.x + inner.width - 1,
+                    y: inner.y,
+                    width: 1,
+                    height: inner.height,
+                };
+                let mut scrollbar_state = ScrollbarState::new(picker.matched.len())
+                    .position(picker.table_state.offset())
+                    .viewport_content_length(picker.viewport);
+                frame.render_stateful_widget(
+                    Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                        .thumb_style(Style::new().fg(ACCENT))
+                        .track_style(Style::new().fg(MUTED))
+                        .begin_symbol(None)
+                        .end_symbol(None),
+                    scrollbar_area,
+                    &mut scrollbar_state,
+                );
+            }
+        }
+
+        // 3. Footer hints.
+        let key = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+        let hint = Style::new().fg(MUTED);
+        let help = Line::from(vec![
+            Span::raw("  "),
+            Span::styled("↑/↓", key),
+            Span::styled(" move · ", hint),
+            Span::styled("space/click", key),
+            Span::styled(" toggle · ", hint),
+            Span::styled("enter", key),
+            Span::styled(" send · ", hint),
+            Span::styled("esc", Style::new().fg(WARNING).add_modifier(Modifier::BOLD)),
+            Span::styled(" back · ", hint),
+            Span::styled(
+                "ctrl+c",
+                Style::new().fg(WARNING).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" quit", hint),
+        ]);
+        frame.render_widget(Paragraph::new(help), help_area);
+    }
+
+    /// the PR table block title, with a spinner while refreshing and arrows that
     /// light up while rows can pan.
     fn table_title(&self) -> Line<'static> {
         let filtered = !self.input.value().is_empty();
@@ -966,10 +1613,10 @@ impl App {
         Line::from(line)
     }
 
-    /// the header row, aligned with the data columns and pannable with them.
+    /// the PR header row, aligned with the data columns and pannable with them.
     fn table_header(&self) -> String {
         format!(
-            "{:>number$}{SPACES}{}{SPACES}{}{SPACES}{}{SPACES}{}",
+            "SEL{SPACES}{:>number$}{SPACES}{}{SPACES}{}{SPACES}{}{SPACES}{}",
             "#",
             pad("REPOSITORY", self.repository_width),
             pad("AUTHOR", self.author_width),
@@ -979,12 +1626,16 @@ impl App {
         )
     }
 
-    /// the full, unpanned row for `index`: fixed width columns joined by
-    /// `SPACES`, with the updated date and time last.
+    /// the full, unpanned PR row for `index`: checkbox + fixed width columns.
     fn row_line(&self, index: usize) -> String {
         let pull_request = &self.pull_requests[index];
+        let checkbox = if self.selected_prs.contains(&pr_key(pull_request)) {
+            "[✓]"
+        } else {
+            "[ ]"
+        };
         format!(
-            "{:>number$}{SPACES}{}{SPACES}{}{SPACES}{}{SPACES}{}",
+            "{checkbox}{SPACES}{:>number$}{SPACES}{}{SPACES}{}{SPACES}{}{SPACES}{}",
             pull_request.number,
             pad(&pull_request.repository, self.repository_width),
             pad(&pull_request.author, self.author_width),
@@ -994,16 +1645,68 @@ impl App {
         )
     }
 
-    /// total width of every column, including the spacing between them and
-    /// the blank padding after the last column.
+    /// total width of every PR column, including spacing and trailing padding.
     fn fixed_width(&self) -> usize {
-        self.number_width
+        CHECKBOX_WIDTH
+            + self.number_width
             + self.repository_width
             + self.author_width
             + self.title_width
             + self.updated_width
             + TRAILING_PADDING
-            + SPACING * 4
+            + SPACING * 5
+    }
+}
+
+fn is_cancel_key(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key(key)
+            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+                && (key.code == KeyCode::Esc
+                    || (key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)))
+    )
+}
+
+fn format_pr_count_label(prs: &[PullRequest]) -> String {
+    match prs {
+        [single] => single.reference(),
+        many => format!("{} pull requests", many.len()),
+    }
+}
+
+fn format_sending_summary(prs: &[PullRequest], mentions: &[GroupMember]) -> String {
+    let pr_part = format_pr_count_label(prs);
+    if mentions.is_empty() {
+        pr_part
+    } else {
+        let names: Vec<String> = mentions
+            .iter()
+            .map(|member| format!("@{}", member.display_name))
+            .collect();
+        format!("{pr_part} → {}", names.join(", "))
+    }
+}
+
+fn format_sent_notice(batch: &SentBatch) -> String {
+    let target = match batch.references.as_slice() {
+        [single] => single.clone(),
+        many => format!("{} pull requests", many.len()),
+    };
+    if batch.mentioned_names.is_empty() {
+        format!("sent {target} to {}", batch.group_name)
+    } else {
+        let mentions: Vec<String> = batch
+            .mentioned_names
+            .iter()
+            .map(|name| format!("@{name}"))
+            .collect();
+        format!(
+            "sent {target} to {} ({})",
+            batch.group_name,
+            mentions.join(", ")
+        )
     }
 }
 
@@ -1025,9 +1728,6 @@ fn pad(text: &str, width: usize) -> String {
 
 /// returns the `width` display columns of `text` starting at `offset`, cutting
 /// content at both edges the way a spreadsheet viewport does.
-///
-/// graphemes are never split, so wide characters and emoji stay intact; a
-/// grapheme straddling the left edge slides into view whole.
 fn slice(text: &str, offset: usize, width: usize) -> String {
     if width == 0 {
         return String::new();
@@ -1087,15 +1787,49 @@ mod tests {
         ]
     }
 
-    fn idle_refresh() -> RefreshFn {
+    fn sample_members() -> Vec<GroupMember> {
+        vec![
+            GroupMember {
+                display_name: "Vasanth".to_string(),
+                phone: Some("+919381882252".to_string()),
+                mention_jid: "919381882252@s.whatsapp.net".to_string(),
+                default_selected: true,
+            },
+            GroupMember {
+                display_name: "Mayur".to_string(),
+                phone: Some("+919921318237".to_string()),
+                mention_jid: "919921318237@s.whatsapp.net".to_string(),
+                default_selected: true,
+            },
+            GroupMember {
+                display_name: "Tanisheesh".to_string(),
+                phone: Some("+919876543210".to_string()),
+                mention_jid: "919876543210@s.whatsapp.net".to_string(),
+                default_selected: false,
+            },
+        ]
+    }
+
+    fn idle_refresh() -> RefreshPrsFn {
         Arc::new(|_| Ok(Vec::new()))
     }
 
-    fn silent_send() -> SendFn {
-        Arc::new(|pr| {
-            Ok(SentPullRequest {
-                url: pr.url(),
+    fn sample_load_members() -> LoadMembersFn {
+        Arc::new(|| {
+            Ok(LoadedGroup {
                 group_name: "INT: Introbot Tech Team".to_string(),
+                members: sample_members(),
+            })
+        })
+    }
+
+    fn silent_send() -> SendBatchFn {
+        Arc::new(|prs, mentions| {
+            Ok(SentBatch {
+                references: prs.iter().map(PullRequest::reference).collect(),
+                urls: prs.iter().map(PullRequest::url).collect(),
+                group_name: "INT: Introbot Tech Team".to_string(),
+                mentioned_names: mentions.iter().map(|m| m.display_name.clone()).collect(),
             })
         })
     }
@@ -1106,6 +1840,7 @@ mod tests {
             "INT: Introbot Tech Team",
             pull_requests.to_vec(),
             idle_refresh(),
+            sample_load_members(),
             silent_send(),
         )
     }
@@ -1127,17 +1862,27 @@ mod tests {
         app.handle_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
     }
 
+    fn wait_until_phase(app: &mut App, predicate: impl Fn(&Phase) -> bool) {
+        for _ in 0..400 {
+            app.poll_background();
+            if predicate(&app.phase) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for expected TUI phase");
+    }
+
     #[test]
     fn renders_centered_loader_while_fetching_pull_requests() {
         let (_tx, rx) = mpsc::channel::<Result<LoadedPullRequests>>();
         let mut app = browsing_app(&[]);
-        app.phase = Phase::Loading { receiver: rx };
+        app.phase = Phase::LoadingPrs { receiver: rx };
 
         let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
         terminal.draw(|frame| app.draw(frame)).expect("draw");
         let buffer = terminal.backend().buffer();
 
-        // verify the loader text lands vertically near the center of the 20-row screen.
         let mut found_row = None;
         for y in 0..20 {
             let line: String = (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>();
@@ -1157,7 +1902,7 @@ mod tests {
     fn transitions_from_loading_to_browsing_when_pull_requests_arrive() {
         let (tx, rx) = mpsc::channel();
         let mut app = browsing_app(&[]);
-        app.phase = Phase::Loading { receiver: rx };
+        app.phase = Phase::LoadingPrs { receiver: rx };
 
         tx.send(Ok(LoadedPullRequests {
             login: "vsnthdev".to_string(),
@@ -1166,14 +1911,14 @@ mod tests {
         .unwrap();
 
         assert!(matches!(app.poll_background(), Action::Continue));
-        assert!(matches!(app.phase, Phase::Browsing));
+        assert!(matches!(app.phase, Phase::BrowsingPrs));
         assert_eq!(app.scope, "@vsnthdev");
         assert_eq!(app.pull_requests.len(), 3);
         assert_eq!(app.state.selected(), Some(0));
     }
 
     #[test]
-    fn renders_zevl_style_columns_and_vosh_brand() {
+    fn renders_zevl_style_columns_with_checkbox_and_vosh_brand() {
         let pull_requests = pull_requests();
         let mut app = browsing_app(&pull_requests);
         let content = render(&mut app, 120, 12);
@@ -1181,10 +1926,10 @@ mod tests {
         assert!(content.contains("vosh"));
         assert!(content.contains("@vsnthdev"));
         assert!(content.contains("▶"));
-        assert!(content.contains("enter/click send"));
+        assert!(content.contains("[ ]"));
 
         let mut position = 0;
-        for header in ["#", "REPOSITORY", "AUTHOR", "TITLE", "UPDATED"] {
+        for header in ["SEL", "#", "REPOSITORY", "AUTHOR", "TITLE", "UPDATED"] {
             let found = content[position..]
                 .find(header)
                 .unwrap_or_else(|| panic!("missing {header} header after {position}: {content}"));
@@ -1193,16 +1938,19 @@ mod tests {
     }
 
     #[test]
-    fn enter_sends_selected_pull_request_and_exits() {
-        let pull_requests = pull_requests();
-        let sent_urls = Arc::new(Mutex::new(Vec::new()));
-        let send_fn: SendFn = {
-            let sent_urls = Arc::clone(&sent_urls);
-            Arc::new(move |pr| {
-                sent_urls.lock().unwrap().push(pr.url());
-                Ok(SentPullRequest {
-                    url: pr.url(),
+    fn space_multi_selects_prs_and_members_then_returns_to_prs_after_sending() {
+        let recorded = Arc::new(Mutex::new(Vec::<(Vec<String>, Vec<String>)>::new()));
+        let send_fn: SendBatchFn = {
+            let recorded = Arc::clone(&recorded);
+            Arc::new(move |prs, mentions| {
+                let urls: Vec<String> = prs.iter().map(PullRequest::url).collect();
+                let names: Vec<String> = mentions.iter().map(|m| m.display_name.clone()).collect();
+                recorded.lock().unwrap().push((urls.clone(), names.clone()));
+                Ok(SentBatch {
+                    references: prs.iter().map(PullRequest::reference).collect(),
+                    urls,
                     group_name: "INT: Introbot Tech Team".to_string(),
+                    mentioned_names: names,
                 })
             })
         };
@@ -1210,110 +1958,137 @@ mod tests {
         let mut app = App::new_browsing(
             "vsnthdev",
             "INT: Introbot Tech Team",
-            pull_requests,
+            pull_requests(),
             idle_refresh(),
+            sample_load_members(),
             send_fn,
         );
-        app.input = "webhook".into();
-        app.requery();
 
-        assert!(matches!(press(&mut app, KeyCode::Enter), Action::Continue));
-        assert!(matches!(app.phase, Phase::Sending { .. }));
-
-        let sending_screen = render(&mut app, 80, 20);
-        assert!(sending_screen.contains("Sending to INT: Introbot Tech Team"));
-        assert!(sending_screen.contains("introbotai/zyntra#14"));
-
-        let mut outcome = None;
-        for _ in 0..400 {
-            if let Action::Exit(exit) = app.poll_background() {
-                outcome = Some(exit);
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-
-        match outcome.expect("send should complete") {
-            BrowseOutcome::Sent(sent) => {
-                assert_eq!(sent.url, "https://github.com/introbotai/zyntra/pull/14");
-                assert_eq!(sent.group_name, "INT: Introbot Tech Team");
-            }
-            _ => panic!("expected Sent outcome"),
-        }
-        assert_eq!(
-            sent_urls.lock().unwrap().as_slice(),
-            ["https://github.com/introbotai/zyntra/pull/14"]
+        // toggle PR #416 (row 0) and PR #14 (row 2) with Space.
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.selected_prs.len(), 2);
+        assert!(
+            app.input.value().is_empty(),
+            "space must not type into query"
         );
+
+        // press Enter -> loads WhatsApp tech group members.
+        press(&mut app, KeyCode::Enter);
+        wait_until_phase(&mut app, |phase| {
+            matches!(phase, Phase::SelectingMembers(_))
+        });
+
+        // verify Vasanth & Mayur are pre-selected by default.
+        let member_screen = render(&mut app, 120, 14);
+        assert!(member_screen.contains("Vasanth"));
+        assert!(member_screen.contains("Mayur"));
+        assert!(member_screen.contains("2 selected"));
+
+        // toggle Tanisheesh (row 2) as an additional mention using Space.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        let updated_screen = render(&mut app, 120, 14);
+        assert!(updated_screen.contains("3 selected"));
+
+        // press Enter -> sends and returns to BrowsingPrs WITHOUT quitting!
+        press(&mut app, KeyCode::Enter);
+        wait_until_phase(&mut app, |phase| matches!(phase, Phase::BrowsingPrs));
+
+        assert!(
+            app.selected_prs.is_empty(),
+            "PR selection clears after send"
+        );
+        assert_eq!(app.sent_batches.len(), 1);
+        let log = recorded.lock().unwrap();
+        assert_eq!(
+            log[0].0,
+            vec![
+                "https://github.com/introbotai/cluster-admin/pull/416",
+                "https://github.com/introbotai/zyntra/pull/14",
+            ]
+        );
+        assert_eq!(log[0].1, vec!["Vasanth", "Mayur", "Tanisheesh"]);
+
+        let after_send_screen = render(&mut app, 120, 12);
+        assert!(after_send_screen.contains("sent 2 pull requests to INT: Introbot Tech Team"));
+
+        // second Enter uses cached members immediately without re-loading.
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.phase, Phase::SelectingMembers(_)));
+
+        // Esc from member picker goes back to PR list; Esc from PR list exits.
+        assert!(matches!(press(&mut app, KeyCode::Esc), Action::Continue));
+        assert!(matches!(app.phase, Phase::BrowsingPrs));
+        assert!(matches!(
+            press(&mut app, KeyCode::Esc),
+            Action::Exit(BrowseOutcome::Done(batches)) if batches.len() == 1
+        ));
     }
 
     #[test]
-    fn clicking_a_pull_request_row_selects_and_sends_it() {
-        let pull_requests = pull_requests();
-        let sent_urls = Arc::new(Mutex::new(Vec::new()));
-        let send_fn: SendFn = {
-            let sent_urls = Arc::clone(&sent_urls);
-            Arc::new(move |pr| {
-                sent_urls.lock().unwrap().push(pr.url());
-                Ok(SentPullRequest {
-                    url: pr.url(),
-                    group_name: "INT: Introbot Tech Team".to_string(),
-                })
-            })
-        };
-
-        let mut app = App::new_browsing(
-            "vsnthdev",
-            "INT: Introbot Tech Team",
-            pull_requests,
-            idle_refresh(),
-            send_fn,
-        );
+    fn clicking_rows_toggles_selection_in_pr_and_member_pickers() {
+        let mut app = browsing_app(&pull_requests());
         render(&mut app, 120, 12);
 
-        // click the second data row (`api-exhibitors` #30).
-        let click = MouseEvent {
+        // left-click second PR row (`api-exhibitors` #30) to toggle it.
+        let pr_click = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: app.table_data_area.x + 4,
             row: app.table_data_area.y + 1,
             modifiers: KeyModifiers::NONE,
         };
-        assert!(matches!(
-            app.handle_event(&Event::Mouse(click)),
-            Action::Continue
-        ));
-        assert!(matches!(app.phase, Phase::Sending { .. }));
+        app.handle_event(&Event::Mouse(pr_click));
+        assert_eq!(app.selected_prs.len(), 1);
+        assert!(app.selected_prs.contains(&(
+            "introbotai".to_string(),
+            "api-exhibitors".to_string(),
+            30
+        )));
 
-        for _ in 0..400 {
-            if let Action::Exit(BrowseOutcome::Sent(sent)) = app.poll_background() {
-                assert_eq!(
-                    sent.url,
-                    "https://github.com/introbotai/api-exhibitors/pull/30"
-                );
-                assert_eq!(
-                    sent_urls.lock().unwrap().as_slice(),
-                    ["https://github.com/introbotai/api-exhibitors/pull/30"]
-                );
-                return;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        panic!("mouse click send did not complete");
+        // advance to member picker and click row 0 (Vasanth) to untoggle it.
+        press(&mut app, KeyCode::Enter);
+        wait_until_phase(&mut app, |phase| {
+            matches!(phase, Phase::SelectingMembers(_))
+        });
+        render(&mut app, 120, 14);
+
+        let member_area = match &app.phase {
+            Phase::SelectingMembers(picker) => picker.data_area,
+            _ => panic!("expected member picker"),
+        };
+        let member_click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: member_area.x + 4,
+            row: member_area.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_event(&Event::Mouse(member_click));
+
+        let Phase::SelectingMembers(picker) = &app.phase else {
+            panic!("expected member picker");
+        };
+        assert!(!picker.selected_members.contains(&0));
+        assert!(picker.selected_members.contains(&1));
     }
 
     #[test]
     fn escape_cancels_during_loading_and_browsing() {
         let (_tx, rx) = mpsc::channel::<Result<LoadedPullRequests>>();
         let mut loading_app = browsing_app(&[]);
-        loading_app.phase = Phase::Loading { receiver: rx };
+        loading_app.phase = Phase::LoadingPrs { receiver: rx };
         assert!(matches!(
             press(&mut loading_app, KeyCode::Esc),
-            Action::Exit(BrowseOutcome::Cancelled)
+            Action::Exit(BrowseOutcome::Done(batches)) if batches.is_empty()
         ));
 
         let mut app = browsing_app(&pull_requests());
         assert!(matches!(
             press(&mut app, KeyCode::Esc),
-            Action::Exit(BrowseOutcome::Cancelled)
+            Action::Exit(BrowseOutcome::Done(batches)) if batches.is_empty()
         ));
     }
 }

@@ -1,15 +1,16 @@
 // fetches the logged-in GitHub user's open pull requests inside a full-screen
-// TUI and sends the chosen pull request link to the hardcoded WhatsApp group.
+// TUI, lets the user pick one or more PRs and WhatsApp tech-group members to
+// @mention, sends formatted review messages, and returns to the PR list.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 
 use crate::github;
 use crate::login::github as github_auth;
-use crate::login::whatsapp;
+use crate::login::whatsapp::{self, GroupSession};
 use crate::pulls::{self, PullRequest};
-use crate::tui::{self, BrowseOutcome, LoadedPullRequests, SentPullRequest};
+use crate::tui::{self, BrowseOutcome, LoadedGroup, LoadedPullRequests, SentBatch};
 
 const TARGET_WHATSAPP_GROUP: &str = "INT:%20Introbot%20Tech%20Team";
 const GITHUB_SESSION_EXPIRED_MESSAGE: &str =
@@ -17,30 +18,99 @@ const GITHUB_SESSION_EXPIRED_MESSAGE: &str =
 
 pub fn run() -> Result<()> {
     let target_group_label = whatsapp::decode_group_name(TARGET_WHATSAPP_GROUP);
+    let whatsapp_session: Arc<Mutex<Option<GroupSession>>> = Arc::new(Mutex::new(None));
 
-    let load: tui::LoadFn = Arc::new(load_user_pull_requests);
-    let refresh: tui::RefreshFn = Arc::new(|login| {
+    let load_prs: tui::LoadPrsFn = Arc::new(load_user_pull_requests);
+    let refresh_prs: tui::RefreshPrsFn = Arc::new(|login| {
         run_with_github_token(None, |token| {
             pulls::open_pull_requests_for_author(token, login)
         })
     });
-    let send: tui::SendFn = Arc::new(|pull_request| {
-        let url = pull_request.url();
-        let message = format_review_message(pull_request);
-        let sent = whatsapp::send_text_to_group(TARGET_WHATSAPP_GROUP, &message)?;
-        Ok(SentPullRequest {
-            url,
-            group_name: sent.group_name,
-        })
-    });
 
-    match tui::run_send_picker(&target_group_label, load, refresh, send)? {
-        BrowseOutcome::Sent(sent) => {
-            cliclack::log::success(format!("sent {} to {}", sent.url, sent.group_name))?;
-            Ok(())
-        }
-        BrowseOutcome::Cancelled => {
-            cliclack::log::info("cancelled without sending a pull request")?;
+    let load_members: tui::LoadMembersFn = {
+        let whatsapp_session = Arc::clone(&whatsapp_session);
+        Arc::new(move || {
+            let session = whatsapp::open_group_session(TARGET_WHATSAPP_GROUP)?;
+            let loaded = LoadedGroup {
+                group_name: session.group_name.clone(),
+                members: session.members.clone(),
+            };
+            *whatsapp_session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session);
+            Ok(loaded)
+        })
+    };
+
+    let send_batch: tui::SendBatchFn = {
+        let whatsapp_session = Arc::clone(&whatsapp_session);
+        Arc::new(move |pull_requests, mentions| {
+            let base_texts: Vec<String> = pull_requests.iter().map(format_review_message).collect();
+            let references: Vec<String> =
+                pull_requests.iter().map(PullRequest::reference).collect();
+            let urls: Vec<String> = pull_requests.iter().map(PullRequest::url).collect();
+
+            let mut guard = whatsapp_session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.is_none() {
+                *guard = Some(whatsapp::open_group_session(TARGET_WHATSAPP_GROUP)?);
+            }
+
+            let result = guard
+                .as_ref()
+                .expect("WhatsApp session just initialized")
+                .send_batch(base_texts, mentions.to_vec());
+
+            match result {
+                Ok(sent) => Ok(SentBatch {
+                    references,
+                    urls,
+                    group_name: sent.group_name,
+                    mentioned_names: sent.mentioned_names,
+                }),
+                Err(error) => {
+                    // drop the failed session so a subsequent send reconnects cleanly.
+                    guard.take();
+                    Err(error)
+                }
+            }
+        })
+    };
+
+    let outcome = tui::run_send_picker(
+        &target_group_label,
+        load_prs,
+        refresh_prs,
+        load_members,
+        send_batch,
+    );
+
+    // drop the live WhatsApp session explicitly so SQLite & contacts flush
+    // cleanly before printing the summary and exiting.
+    drop(
+        whatsapp_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take(),
+    );
+
+    match outcome? {
+        BrowseOutcome::Done(batches) => {
+            let total_urls: Vec<String> = batches.iter().flat_map(|b| b.urls.clone()).collect();
+            let group_name = batches
+                .last()
+                .map(|b| b.group_name.as_str())
+                .unwrap_or(&target_group_label);
+
+            match total_urls.as_slice() {
+                [] => cliclack::log::info("quit without sending a pull request")?,
+                [url] => cliclack::log::success(format!("sent {url} to {group_name}"))?,
+                urls => cliclack::log::success(format!(
+                    "sent {} pull requests to {group_name}",
+                    urls.len()
+                ))?,
+            }
             Ok(())
         }
         BrowseOutcome::Failed(error) => Err(error),

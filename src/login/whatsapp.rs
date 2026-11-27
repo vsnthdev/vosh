@@ -1,26 +1,28 @@
-// WhatsApp companion-device login via `whatsapp-rust`.
+// WhatsApp companion-device login and group messaging via `whatsapp-rust`.
 //
-// Persists the authenticated session in a per-user SQLite store so subsequent
-// runs reuse the session without re-scanning. When no valid session exists,
-// starts a local HTTP server on a random 5-digit port, opens a QR login page
-// in the browser, and exits as soon as either authentication completes (also
-// closing the page via JS) or the user closes the page.
+// Persists the authenticated session in a per-user SQLite store (and a local
+// contact display-name cache alongside it) so subsequent runs reuse the session
+// without re-scanning.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, mpsc as std_mpsc};
+use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::sync::{mpsc, oneshot};
-use whatsapp_rust::GroupOverview;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore::store::traits::DeviceStore;
 use whatsapp_rust::wacore::types::events::{ConnectFailureReason, ServerAck};
+use whatsapp_rust::{AppStateResyncMode, GroupOverview, GroupParticipant, UserInfo, WAPatchName};
 
+mod contacts;
 mod server;
 
+use contacts::{ContactCache, ContactCacheHandler, contacts_path_for, normalize_digits};
 use server::QrServer;
 
 const APP_DIR_NAME: &str = "vosh";
@@ -28,10 +30,105 @@ const DB_FILE_NAME: &str = "whatsapp.db";
 const EXISTING_SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 const SEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 const SEND_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTACT_SYNC_TIMEOUT: Duration = Duration::from_secs(12);
+const USER_INFO_TIMEOUT: Duration = Duration::from_secs(8);
 const STORE_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// reviewers pre-selected by default in `vosh send` (display fallback, phone suffix).
+pub const DEFAULT_REVIEWERS: [(&str, &str); 2] =
+    [("Vasanth", "9381882252"), ("Mayur", "9921318237")];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMember {
+    /// human-readable display name shown in the picker.
+    pub display_name: String,
+    /// formatted phone number (e.g. `"+919381882252"`), if known.
+    pub phone: Option<String>,
+    /// canonical non-AD JID in the group's addressing mode (`...@s.whatsapp.net` or `...@lid`).
+    pub mention_jid: String,
+    /// whether this member is pre-selected by default.
+    pub default_selected: bool,
+}
+
+impl GroupMember {
+    /// searchable text used by the fuzzy member filter.
+    pub fn search_label(&self) -> String {
+        match &self.phone {
+            Some(phone) => format!("{} {phone}", self.display_name),
+            None => self.display_name.clone(),
+        }
+    }
+
+    /// `@<user>` token inserted into the message body so WhatsApp highlights
+    /// and notifies this participant.
+    pub fn mention_token(&self) -> String {
+        let user = self
+            .mention_jid
+            .split('@')
+            .next()
+            .unwrap_or(&self.mention_jid);
+        format!("@{user}")
+    }
+}
 
 pub struct SentGroupMessage {
     pub group_name: String,
+    pub mentioned_names: Vec<String>,
+}
+
+/// live WhatsApp session connected to the target tech group, holding the
+/// resolved member list so sending one or more batches requires no reconnect.
+pub struct GroupSession {
+    pub group_name: String,
+    pub members: Vec<GroupMember>,
+    cmd_tx: Option<mpsc::UnboundedSender<SessionCommand>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+enum SessionCommand {
+    SendBatch {
+        base_texts: Vec<String>,
+        mentions: Vec<GroupMember>,
+        reply_tx: std_mpsc::Sender<Result<SentGroupMessage>>,
+    },
+}
+
+impl GroupSession {
+    /// sends one message per entry in `base_texts` (appending a blank line and
+    /// `@mentions` when non-empty) over the already-connected WhatsApp session,
+    /// keeping the session alive for subsequent sends.
+    pub fn send_batch(
+        &self,
+        base_texts: Vec<String>,
+        mentions: Vec<GroupMember>,
+    ) -> Result<SentGroupMessage> {
+        let cmd_tx = self
+            .cmd_tx
+            .as_ref()
+            .context("WhatsApp session is no longer active")?;
+        let (reply_tx, reply_rx) = std_mpsc::channel();
+        cmd_tx
+            .send(SessionCommand::SendBatch {
+                base_texts,
+                mentions,
+                reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("WhatsApp session closed before sending"))?;
+
+        reply_rx
+            .recv()
+            .context("WhatsApp session terminated before confirming send")?
+    }
+}
+
+impl Drop for GroupSession {
+    fn drop(&mut self) {
+        // dropping `cmd_tx` wakes the parked worker so it flushes SQLite and exits cleanly.
+        self.cmd_tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 pub fn run() -> Result<()> {
@@ -43,16 +140,67 @@ pub fn run() -> Result<()> {
     runtime.block_on(run_async())
 }
 
-/// sends a plain-text message to the joined WhatsApp group matching
-/// `target_group_name` using the persisted session, then flushes and closes the
-/// client cleanly.
-pub fn send_text_to_group(target_group_name: &str, text: &str) -> Result<SentGroupMessage> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("failed to initialize async runtime for WhatsApp send")?;
+/// opens a live WhatsApp connection using the persisted session, locates
+/// `target_group_name`, fetches and resolves its members' display names, and
+/// returns a ready-to-send [`GroupSession`].
+pub fn open_group_session(target_group_name: &str) -> Result<GroupSession> {
+    let path = db_path()?;
+    if !path.exists() {
+        bail!("you're not authenticated with WhatsApp, run `vosh login whatsapp` first");
+    }
 
-    runtime.block_on(send_text_to_group_async(target_group_name, text))
+    let target = target_group_name.to_string();
+    let (init_tx, init_rx) = std_mpsc::channel::<Result<(String, Vec<GroupMember>)>>();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
+
+    let worker = thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let _ = init_tx.send(
+                    Err(error).context("failed to initialize async runtime for WhatsApp send"),
+                );
+                return;
+            }
+        };
+        runtime.block_on(group_session_worker(path, target, init_tx, cmd_rx));
+    });
+
+    match init_rx
+        .recv()
+        .context("WhatsApp worker exited before loading group members")?
+    {
+        Ok((group_name, members)) => Ok(GroupSession {
+            group_name,
+            members,
+            cmd_tx: Some(cmd_tx),
+            worker: Some(worker),
+        }),
+        Err(error) => {
+            drop(cmd_tx);
+            let _ = worker.join();
+            Err(error)
+        }
+    }
+}
+
+/// appends a blank line and space-separated `@<user>` mention tokens to
+/// `base_text` when `mentions` is non-empty, returning `(message_text, mentioned_jids)`.
+pub fn build_mention_message(base_text: &str, mentions: &[GroupMember]) -> (String, Vec<String>) {
+    if mentions.is_empty() {
+        return (base_text.to_string(), Vec::new());
+    }
+
+    let tokens: Vec<String> = mentions.iter().map(GroupMember::mention_token).collect();
+    let jids: Vec<String> = mentions
+        .iter()
+        .map(|member| member.mention_jid.clone())
+        .collect();
+
+    (format!("{base_text}\n\n{}", tokens.join(" ")), jids)
 }
 
 /// decodes `%XX` hex escapes (such as `%20`) in a group name for display or
@@ -118,25 +266,46 @@ fn find_matching_group(groups: &[GroupOverview], target_name: &str) -> Option<(J
     })
 }
 
-async fn send_text_to_group_async(target_group_name: &str, text: &str) -> Result<SentGroupMessage> {
-    let path = db_path()?;
-    if !path.exists() {
-        bail!("you're not authenticated with WhatsApp, run `vosh login whatsapp` first");
+async fn group_session_worker(
+    path: PathBuf,
+    target_group_name: String,
+    init_tx: std_mpsc::Sender<Result<(String, Vec<GroupMember>)>>,
+    mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
+) {
+    let store = match open_store(&path).await {
+        Ok(store) => store,
+        Err(error) => {
+            let _ = init_tx.send(Err(error));
+            return;
+        }
+    };
+
+    match has_stored_session(&store).await {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = init_tx.send(Err(anyhow::anyhow!(
+                "you're not authenticated with WhatsApp, run `vosh login whatsapp` first"
+            )));
+            return;
+        }
+        Err(error) => {
+            let _ = init_tx.send(Err(error));
+            return;
+        }
     }
 
-    let store = open_store(&path).await?;
-    if !has_stored_session(&store).await? {
-        bail!("you're not authenticated with WhatsApp, run `vosh login whatsapp` first");
-    }
+    let contacts_path = contacts_path_for(&path);
+    let contacts_cache = Arc::new(StdMutex::new(ContactCache::load(&contacts_path)));
 
     let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
     let ready_tx = Arc::new(tokio::sync::Mutex::new(Some(ready_tx)));
     let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<ServerAck>();
 
     let tx_for_events = Arc::clone(&ready_tx);
-    let bot = Bot::builder()
+    let bot = match Bot::builder()
         .with_backend(store)
         .skip_history_sync()
+        .with_event_handler(ContactCacheHandler::new(Arc::clone(&contacts_cache)))
         .on_event_for(
             &[
                 EventKind::Connected,
@@ -193,7 +362,14 @@ async fn send_text_to_group_async(target_group_name: &str, text: &str) -> Result
         )
         .build()
         .await
-        .context("failed to initialize WhatsApp client")?;
+        .context("failed to initialize WhatsApp client")
+    {
+        Ok(bot) => bot,
+        Err(error) => {
+            let _ = init_tx.send(Err(error));
+            return;
+        }
+    };
 
     let client = bot.client();
     let store_release = client.store_release();
@@ -214,24 +390,95 @@ async fn send_text_to_group_async(target_group_name: &str, text: &str) -> Result
         }
     };
 
-    let send_result = match connect_result {
-        Ok(()) => send_to_matched_group(&client, &mut ack_rx, target_group_name, text).await,
-        Err(error) => Err(error),
+    if let Err(error) = connect_result {
+        save_contacts_best_effort(&contacts_cache, &contacts_path);
+        drop(client);
+        shutdown_bot(handle, handle_completed, store_release).await;
+        let _ = init_tx.send(Err(error));
+        return;
+    }
+
+    let load_result = load_group_members(&client, &contacts_cache, &target_group_name).await;
+    save_contacts_best_effort(&contacts_cache, &contacts_path);
+
+    let (group_jid, group_name) = match load_result {
+        Ok((group_jid, group_name, members)) => {
+            if init_tx.send(Ok((group_name.clone(), members))).is_err() {
+                drop(client);
+                shutdown_bot(handle, handle_completed, store_release).await;
+                return;
+            }
+            (group_jid, group_name)
+        }
+        Err(error) => {
+            drop(client);
+            shutdown_bot(handle, handle_completed, store_release).await;
+            let _ = init_tx.send(Err(error));
+            return;
+        }
     };
 
-    // release our client clone before shutting down so `store_release` can resolve.
+    // stay connected across one or more sends until the TUI exits and drops `cmd_tx`.
+    loop {
+        let command = tokio::select! {
+            cmd = cmd_rx.recv() => cmd,
+            _ = &mut handle => {
+                handle_completed = true;
+                None
+            }
+        };
+
+        let Some(SessionCommand::SendBatch {
+            base_texts,
+            mentions,
+            reply_tx,
+        }) = command
+        else {
+            break;
+        };
+
+        let send_result = send_group_messages_with_mentions(
+            &client,
+            &mut ack_rx,
+            &group_jid,
+            &group_name,
+            &base_texts,
+            &mentions,
+        )
+        .await;
+        save_contacts_best_effort(&contacts_cache, &contacts_path);
+        let _ = reply_tx.send(send_result);
+    }
+
+    save_contacts_best_effort(&contacts_cache, &contacts_path);
     drop(client);
     shutdown_bot(handle, handle_completed, store_release).await;
-
-    send_result
 }
 
-async fn send_to_matched_group(
+async fn load_group_members(
     client: &Arc<Client>,
-    ack_rx: &mut mpsc::UnboundedReceiver<ServerAck>,
+    contacts_cache: &Arc<StdMutex<ContactCache>>,
     target_group_name: &str,
-    text: &str,
-) -> Result<SentGroupMessage> {
+) -> Result<(Jid, String, Vec<GroupMember>)> {
+    // if we don't have a cached address book yet (e.g. session paired before
+    // contact caching was added), ask WhatsApp for a snapshot of the contacts
+    // app-state collection once. The inline ContactCacheHandler populates
+    // `contacts_cache` synchronously as mutations dispatch.
+    let cache_empty = contacts_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_empty();
+    if cache_empty {
+        let _ = tokio::time::timeout(
+            CONTACT_SYNC_TIMEOUT,
+            client.resync_app_state(
+                [WAPatchName::CriticalUnblockLow],
+                AppStateResyncMode::Snapshot,
+            ),
+        )
+        .await;
+    }
+
     let groups = client
         .groups()
         .list_participating()
@@ -246,31 +493,309 @@ async fn send_to_matched_group(
         );
     };
 
-    let sent = client
-        .send_text(group_jid, text)
+    let mut metadata = client
+        .groups()
+        .fetch_metadata(&group_jid)
         .await
-        .with_context(|| format!("failed to send message to WhatsApp group \"{group_name}\""))?;
+        .with_context(|| format!("failed to fetch members of WhatsApp group \"{group_name}\""))?;
 
-    let sent_id = sent.message_id.as_str();
-    if let Ok(ack_result) = tokio::time::timeout(SEND_ACK_TIMEOUT, async {
-        while let Some(ack) = ack_rx.recv().await {
-            if ack.id == sent_id {
-                if let Some(error_code) = ack.error {
-                    return Err(anyhow::anyhow!(
-                        "WhatsApp rejected the message to \"{group_name}\" (error {error_code})"
-                    ));
+    client
+        .groups()
+        .resolve_participant_addresses(&mut metadata)
+        .await;
+
+    // query usync `get_user_info` for participants missing a contact name or PN
+    // so we can pick up verified business names, usernames, and PN/LID mappings.
+    let query_jids: Vec<Jid> = {
+        let cache = contacts_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        metadata
+            .participants
+            .iter()
+            .filter(|participant| {
+                let phone = participant_phone_digits(participant, &cache);
+                let lid = participant_lid_user(participant);
+                phone.is_none() || cache.name_for(phone.as_deref(), lid.as_deref()).is_none()
+            })
+            .map(|participant| {
+                participant
+                    .phone_number
+                    .as_ref()
+                    .unwrap_or(&participant.jid)
+                    .to_non_ad()
+            })
+            .collect()
+    };
+
+    let user_info = if query_jids.is_empty() {
+        HashMap::new()
+    } else {
+        tokio::time::timeout(
+            USER_INFO_TIMEOUT,
+            client.contacts().get_user_info(&query_jids),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+    };
+
+    let self_pn = client.pn();
+    let self_lid = client.lid();
+    let self_push_name = client.push_name();
+
+    let cache = contacts_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let members = build_group_members(
+        &metadata.participants,
+        &cache,
+        &user_info,
+        self_pn.as_ref(),
+        self_lid.as_ref(),
+        &self_push_name,
+    );
+
+    Ok((group_jid, group_name, members))
+}
+
+async fn send_group_messages_with_mentions(
+    client: &Arc<Client>,
+    ack_rx: &mut mpsc::UnboundedReceiver<ServerAck>,
+    group_jid: &Jid,
+    group_name: &str,
+    base_texts: &[String],
+    mentions: &[GroupMember],
+) -> Result<SentGroupMessage> {
+    for base_text in base_texts {
+        let (text, mentioned_jids) = build_mention_message(base_text, mentions);
+        let message = if mentioned_jids.is_empty() {
+            wa::Message::text(text)
+        } else {
+            let mut context = wa::ContextInfo::default();
+            context.mentioned_jid = mentioned_jids;
+            wa::Message::text_with_context(text, context)
+        };
+
+        let sent = client
+            .send_message(group_jid.clone(), message)
+            .await
+            .with_context(|| {
+                format!("failed to send message to WhatsApp group \"{group_name}\"")
+            })?;
+
+        let sent_id = sent.message_id.as_str();
+        if let Ok(ack_result) = tokio::time::timeout(SEND_ACK_TIMEOUT, async {
+            while let Some(ack) = ack_rx.recv().await {
+                if ack.id == sent_id {
+                    if let Some(error_code) = ack.error {
+                        return Err(anyhow::anyhow!(
+                            "WhatsApp rejected the message to \"{group_name}\" (error {error_code})"
+                        ));
+                    }
+                    return Ok(());
                 }
-                return Ok(());
             }
+            Ok(())
+        })
+        .await
+        {
+            ack_result?;
         }
-        Ok(())
-    })
-    .await
-    {
-        ack_result?;
     }
 
-    Ok(SentGroupMessage { group_name })
+    let mentioned_names = mentions
+        .iter()
+        .map(|member| member.display_name.clone())
+        .collect();
+    Ok(SentGroupMessage {
+        group_name: group_name.to_string(),
+        mentioned_names,
+    })
+}
+
+fn participant_lid_user(participant: &GroupParticipant) -> Option<String> {
+    if let Some(lid) = &participant.lid
+        && !lid.user.is_empty()
+    {
+        return Some(lid.user.to_string());
+    }
+    if participant.jid.server.is_lid_family() && !participant.jid.user.is_empty() {
+        return Some(participant.jid.user.to_string());
+    }
+    None
+}
+
+fn participant_phone_digits(
+    participant: &GroupParticipant,
+    cache: &ContactCache,
+) -> Option<String> {
+    if let Some(pn) = &participant.phone_number
+        && let Some(digits) = normalize_digits(&pn.user)
+    {
+        return Some(digits);
+    }
+    if participant.jid.server.is_pn_family()
+        && let Some(digits) = normalize_digits(&participant.jid.user)
+    {
+        return Some(digits);
+    }
+    if let Some(lid) = participant_lid_user(participant)
+        && let Some(phone) = cache.phone_for_lid(&lid)
+    {
+        return Some(phone.to_string());
+    }
+    None
+}
+
+fn default_reviewer_match(
+    phone_digits: Option<&str>,
+    display_name: Option<&str>,
+) -> Option<(usize, &'static str)> {
+    if let Some(digits) = phone_digits {
+        for (rank, (name, suffix)) in DEFAULT_REVIEWERS.iter().enumerate() {
+            if digits == *suffix || digits.ends_with(suffix) {
+                return Some((rank, *name));
+            }
+        }
+        // phone number is known and doesn't match any default reviewer; don't
+        // falsely pre-select another colleague who happens to share a first name.
+        return None;
+    }
+
+    // fallback only when WhatsApp hid the phone number behind a LID.
+    let name = display_name?.trim().to_lowercase();
+    for (rank, (default_name, _)) in DEFAULT_REVIEWERS.iter().enumerate() {
+        let needle = default_name.to_lowercase();
+        if name == needle
+            || name.starts_with(&format!("{needle} "))
+            || name.split_whitespace().any(|word| word == needle)
+        {
+            return Some((rank, *default_name));
+        }
+    }
+    None
+}
+
+fn build_group_members(
+    participants: &[GroupParticipant],
+    cache: &ContactCache,
+    user_info: &HashMap<Jid, UserInfo>,
+    self_pn: Option<&Jid>,
+    self_lid: Option<&Jid>,
+    self_push_name: &str,
+) -> Vec<GroupMember> {
+    let self_pn_digits = self_pn.and_then(|jid| normalize_digits(&jid.user));
+    let self_lid_user = self_lid.map(|jid| jid.user.as_str());
+
+    let mut ranked: Vec<(Option<usize>, GroupMember)> = participants
+        .iter()
+        .map(|participant| {
+            let mention_jid = participant.jid.to_non_ad();
+            let lid_user = participant_lid_user(participant);
+
+            let info = user_info
+                .get(&mention_jid)
+                .or_else(|| {
+                    participant
+                        .phone_number
+                        .as_ref()
+                        .and_then(|pn| user_info.get(&pn.to_non_ad()))
+                })
+                .or_else(|| {
+                    participant
+                        .lid
+                        .as_ref()
+                        .and_then(|lid| user_info.get(&lid.to_non_ad()))
+                });
+
+            let phone_digits = participant_phone_digits(participant, cache).or_else(|| {
+                info.and_then(|u| u.pn_jid.as_ref())
+                    .and_then(|pn| normalize_digits(&pn.user))
+            });
+
+            let is_self = (phone_digits.is_some() && phone_digits == self_pn_digits)
+                || (lid_user.is_some() && lid_user.as_deref() == self_lid_user);
+
+            let resolved_name = cache
+                .name_for(phone_digits.as_deref(), lid_user.as_deref())
+                .map(str::to_string)
+                .or_else(|| {
+                    participant
+                        .details
+                        .as_deref()
+                        .and_then(|d| d.display_name.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    info.and_then(|u| u.verified_name.as_ref())
+                        .and_then(|v| v.name.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    is_self
+                        .then(|| self_push_name.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    participant
+                        .username
+                        .as_deref()
+                        .or_else(|| info.and_then(|u| u.username.as_deref()))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|u| format!("@{u}"))
+                });
+
+            let default_match =
+                default_reviewer_match(phone_digits.as_deref(), resolved_name.as_deref());
+            let phone = phone_digits.map(|digits| format!("+{digits}"));
+
+            let display_name = resolved_name
+                .or_else(|| default_match.map(|(_, fallback_name)| fallback_name.to_string()))
+                .or_else(|| phone.clone())
+                .unwrap_or_else(|| format!("@{}", mention_jid.user));
+
+            let member = GroupMember {
+                display_name,
+                phone,
+                mention_jid: mention_jid.to_string(),
+                default_selected: default_match.is_some(),
+            };
+            (default_match.map(|(rank, _)| rank), member)
+        })
+        .collect();
+
+    // show pre-selected defaults first (Vasanth, Mayur), then everyone else
+    // sorted alphabetically by display name.
+    ranked.sort_by(|(rank_a, member_a), (rank_b, member_b)| {
+        let group_a = rank_a.unwrap_or(usize::MAX);
+        let group_b = rank_b.unwrap_or(usize::MAX);
+        group_a
+            .cmp(&group_b)
+            .then_with(|| {
+                member_a
+                    .display_name
+                    .to_lowercase()
+                    .cmp(&member_b.display_name.to_lowercase())
+            })
+            .then_with(|| member_a.mention_jid.cmp(&member_b.mention_jid))
+    });
+
+    ranked.into_iter().map(|(_, member)| member).collect()
+}
+
+fn save_contacts_best_effort(cache: &Arc<StdMutex<ContactCache>>, path: &Path) {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _ = guard.save_if_dirty(path);
 }
 
 /// returns the persistent SQLite database path used to store the WhatsApp session.
@@ -287,13 +812,14 @@ async fn run_async() -> Result<()> {
 
     let store = open_store(&path).await?;
     let store = if has_stored_session(&store).await? {
-        match verify_existing_session(store).await? {
+        match verify_existing_session(store, &path).await? {
             SessionCheck::Authenticated(account) => {
                 println!("you're already authenticated with WhatsApp as {account}");
                 return Ok(());
             }
             SessionCheck::Expired => {
                 remove_db_files(&path)?;
+                contacts::remove_contacts_file(&path);
                 open_store(&path).await?
             }
         }
@@ -301,7 +827,7 @@ async fn run_async() -> Result<()> {
         store
     };
 
-    login_with_qr(store).await
+    login_with_qr(store, &path).await
 }
 
 async fn open_store(path: &Path) -> Result<SqliteStore> {
@@ -329,9 +855,12 @@ enum SessionCheck {
     Expired,
 }
 
-async fn verify_existing_session(store: SqliteStore) -> Result<SessionCheck> {
+async fn verify_existing_session(store: SqliteStore, db_path: &Path) -> Result<SessionCheck> {
     let spinner = cliclack::spinner();
     spinner.start("checking your WhatsApp session");
+
+    let contacts_path = contacts_path_for(db_path);
+    let contacts_cache = Arc::new(StdMutex::new(ContactCache::load(&contacts_path)));
 
     let (result_tx, result_rx) = oneshot::channel::<Result<SessionCheck>>();
     let result_tx = Arc::new(tokio::sync::Mutex::new(Some(result_tx)));
@@ -340,6 +869,7 @@ async fn verify_existing_session(store: SqliteStore) -> Result<SessionCheck> {
     let bot = Bot::builder()
         .with_backend(store)
         .skip_history_sync()
+        .with_event_handler(ContactCacheHandler::new(Arc::clone(&contacts_cache)))
         .on_event_for(
             &[
                 EventKind::Connected,
@@ -410,6 +940,7 @@ async fn verify_existing_session(store: SqliteStore) -> Result<SessionCheck> {
         }
     };
 
+    save_contacts_best_effort(&contacts_cache, &contacts_path);
     shutdown_bot(handle, handle_completed, store_release).await;
 
     match &check_result {
@@ -432,10 +963,13 @@ enum LoginOutcome {
     Failed(String),
 }
 
-async fn login_with_qr(store: SqliteStore) -> Result<()> {
+async fn login_with_qr(store: SqliteStore, db_path: &Path) -> Result<()> {
     let mut qr_server = QrServer::start().await?;
     let url = qr_server.url();
     let publisher = qr_server.publisher();
+
+    let contacts_path = contacts_path_for(db_path);
+    let contacts_cache = Arc::new(StdMutex::new(ContactCache::load(&contacts_path)));
 
     let (outcome_tx, outcome_rx) = oneshot::channel::<LoginOutcome>();
     let outcome_tx = Arc::new(tokio::sync::Mutex::new(Some(outcome_tx)));
@@ -444,6 +978,7 @@ async fn login_with_qr(store: SqliteStore) -> Result<()> {
     let bot = Bot::builder()
         .with_backend(store)
         .skip_history_sync()
+        .with_event_handler(ContactCacheHandler::new(Arc::clone(&contacts_cache)))
         .with_device_props(
             DevicePropsOverride::new()
                 .with_os(device_os_name())
@@ -553,8 +1088,9 @@ async fn login_with_qr(store: SqliteStore) -> Result<()> {
         outcome = outcome_rx => {
             match outcome {
                 Ok(LoginOutcome::Authenticated(account)) => {
-                    // flush and release the SQLite store before signalling
+                    // flush contacts and release the SQLite store before signalling
                     // the browser and exiting so the session is durable.
+                    save_contacts_best_effort(&contacts_cache, &contacts_path);
                     shutdown_bot(handle, false, store_release).await;
                     qr_server.publish_authenticated(account.clone()).await;
                     qr_server.shutdown().await;
@@ -590,6 +1126,7 @@ async fn login_with_qr(store: SqliteStore) -> Result<()> {
     };
 
     qr_server.shutdown().await;
+    save_contacts_best_effort(&contacts_cache, &contacts_path);
     shutdown_bot(handle, handle_completed, store_release).await;
     final_result
 }
@@ -789,5 +1326,95 @@ mod tests {
 
         let other = vec![overview("444@g.us", Some("Another Group"))];
         assert!(find_matching_group(&other, target).is_none());
+    }
+
+    #[test]
+    fn builds_mention_message_with_blank_line_and_at_tokens() {
+        let base = "*REQUEST FOR PR REVIEW*\n\n*surveys-page*\n\nhttps://github.com/introbotai/surveys-page/pull/11";
+
+        let (plain, jids) = build_mention_message(base, &[]);
+        assert_eq!(plain, base);
+        assert!(jids.is_empty());
+
+        let mentions = vec![
+            GroupMember {
+                display_name: "Vasanth".to_string(),
+                phone: Some("+919381882252".to_string()),
+                mention_jid: "919381882252@s.whatsapp.net".to_string(),
+                default_selected: true,
+            },
+            GroupMember {
+                display_name: "Mayur".to_string(),
+                phone: Some("+919921318237".to_string()),
+                mention_jid: "183082158141655@lid".to_string(),
+                default_selected: true,
+            },
+        ];
+
+        let (text, jids) = build_mention_message(base, &mentions);
+        assert_eq!(text, format!("{base}\n\n@919381882252 @183082158141655"));
+        assert_eq!(
+            jids,
+            vec![
+                "919381882252@s.whatsapp.net".to_string(),
+                "183082158141655@lid".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn preselects_vasanth_and_mayur_and_sorts_them_first() {
+        let mut cache = ContactCache::default();
+        let mut mayur_action = wa::sync_action_value::ContactAction::default();
+        mayur_action.full_name = Some("Mayur Patel".to_string());
+        mayur_action.pn_jid = Some("919921318237@s.whatsapp.net".to_string());
+        cache.apply_contact_update(
+            &whatsapp_rust::wacore::types::events::ContactUpdate::builder()
+                .jid("919921318237@s.whatsapp.net".parse().unwrap())
+                .timestamp(whatsapp_rust::chrono::Utc::now())
+                .action(Box::new(mayur_action))
+                .from_full_sync(true)
+                .build(),
+        );
+
+        let mut alice_action = wa::sync_action_value::ContactAction::default();
+        alice_action.full_name = Some("Alice".to_string());
+        cache.apply_contact_update(
+            &whatsapp_rust::wacore::types::events::ContactUpdate::builder()
+                .jid("911234567890@s.whatsapp.net".parse().unwrap())
+                .timestamp(whatsapp_rust::chrono::Utc::now())
+                .action(Box::new(alice_action))
+                .from_full_sync(true)
+                .build(),
+        );
+
+        // Vasanth as a LID participant with resolved phone_number and no cached
+        // contact name yet (should fall back to "Vasanth" and be pre-selected).
+        let mut vasanth = GroupParticipant::new("100001@lid".parse().unwrap());
+        vasanth.phone_number = Some("919381882252@s.whatsapp.net".parse().unwrap());
+
+        let mayur = GroupParticipant::new("919921318237@s.whatsapp.net".parse().unwrap());
+        let alice = GroupParticipant::new("911234567890@s.whatsapp.net".parse().unwrap());
+
+        let members = build_group_members(
+            &[alice, mayur, vasanth],
+            &cache,
+            &HashMap::new(),
+            None,
+            None,
+            "",
+        );
+
+        assert_eq!(members.len(), 3);
+        assert_eq!(members[0].display_name, "Vasanth");
+        assert!(members[0].default_selected);
+        assert_eq!(members[0].mention_jid, "100001@lid");
+
+        assert_eq!(members[1].display_name, "Mayur Patel");
+        assert!(members[1].default_selected);
+        assert_eq!(members[1].mention_jid, "919921318237@s.whatsapp.net");
+
+        assert_eq!(members[2].display_name, "Alice");
+        assert!(!members[2].default_selected);
     }
 }
