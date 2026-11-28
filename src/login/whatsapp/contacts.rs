@@ -140,6 +140,27 @@ impl ContactCache {
         }
     }
 
+    pub fn apply_pushname(&mut self, jid_str: &str, pushname: &str) {
+        let name = pushname.trim();
+        if name.is_empty() {
+            return;
+        }
+        // Only fill in names not already known from the user's phone contacts
+        // so address-book entries always take precedence over WhatsApp push names.
+        if let Some(phone_digits) = extract_phone_from_str(jid_str)
+            && !self.by_phone.contains_key(&phone_digits)
+        {
+            self.by_phone.insert(phone_digits, name.to_string());
+            self.dirty = true;
+        }
+        if let Some(lid_user) = extract_lid_from_str(jid_str)
+            && !self.by_lid.contains_key(&lid_user)
+        {
+            self.by_lid.insert(lid_user, name.to_string());
+            self.dirty = true;
+        }
+    }
+
     pub fn phone_for_lid(&self, lid_user: &str) -> Option<&str> {
         self.lid_to_phone.get(lid_user).map(String::as_str)
     }

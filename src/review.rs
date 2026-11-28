@@ -1,0 +1,715 @@
+// `vosh review` — fetches PR review requests posted in the WhatsApp tech group,
+// hydrates their GitHub PR titles, classifies them by exact reply status
+// ("To be reviewed", "Approved", and "Changes requested"), and renders them in
+// a 3-tab Ratatui TUI.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::github;
+use crate::login::github as github_auth;
+use crate::login::whatsapp::{
+    self, ReplyRequest, ReviewSession, ReviewSnapshot, SenderDirectory, StoredGroupMessage,
+    TARGET_TECH_GROUP,
+};
+use crate::pulls;
+
+mod tui;
+
+const REVIEW_HEADER: &str = "*REQUEST FOR PR REVIEW*";
+const TITLES_CACHE_FILE: &str = "pr_titles.json";
+pub const APPROVED_REPLY: &str = "Cleared for merging ✅";
+pub const CHANGES_REQUESTED_REPLY: &str =
+    "Requested additional changes, please check the PR for exact changes requested.";
+
+type PrKey = (String, String, u64);
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct DiskTitleCache {
+    #[serde(default)]
+    titles: HashMap<String, String>,
+    #[serde(skip)]
+    path: Option<PathBuf>,
+    #[serde(skip)]
+    dirty: bool,
+}
+
+impl DiskTitleCache {
+    fn load(path: PathBuf) -> Self {
+        let mut cache: Self = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        cache.path = Some(path);
+        cache.dirty = false;
+        cache
+    }
+
+    fn cache_key(key: &PrKey) -> String {
+        format!("{}/{}#{}", key.0, key.1, key.2)
+    }
+
+    fn get(&self, key: &PrKey) -> Option<&str> {
+        self.titles.get(&Self::cache_key(key)).map(String::as_str)
+    }
+
+    fn contains(&self, key: &PrKey) -> bool {
+        self.titles.contains_key(&Self::cache_key(key))
+    }
+
+    fn insert(&mut self, key: &PrKey, title: String) {
+        let k = Self::cache_key(key);
+        if self.titles.get(&k).map(String::as_str) != Some(title.as_str()) {
+            self.titles.insert(k, title);
+            self.dirty = true;
+        }
+    }
+
+    fn save_if_dirty(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(payload) = serde_json::to_string_pretty(self)
+            && fs::write(path, payload).is_ok()
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            }
+            self.dirty = false;
+        }
+    }
+}
+
+fn pr_titles_cache_path(db_path: &Path) -> PathBuf {
+    db_path.with_file_name(TITLES_CACHE_FILE)
+}
+
+type TitleCache = Arc<Mutex<DiskTitleCache>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewStatus {
+    ToBeReviewed,
+    Approved,
+    ChangesRequested,
+}
+
+impl ReviewStatus {
+    pub const ALL: [Self; 3] = [Self::ToBeReviewed, Self::Approved, Self::ChangesRequested];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ToBeReviewed => "To be reviewed",
+            Self::Approved => "Approved",
+            Self::ChangesRequested => "Changes requested",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::ToBeReviewed => Self::Approved,
+            Self::Approved => Self::ChangesRequested,
+            Self::ChangesRequested => Self::ToBeReviewed,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::ToBeReviewed => Self::ChangesRequested,
+            Self::Approved => Self::ToBeReviewed,
+            Self::ChangesRequested => Self::Approved,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewPost {
+    pub message_id: String,
+    pub raw_text: String,
+    pub sender_jid: Option<String>,
+    pub from_me: bool,
+    pub owner: String,
+    pub repository: String,
+    /// canonical GitHub repo slug parsed from the PR URL (used for GitHub API lookups).
+    pub url_repository: String,
+    pub number: u64,
+    pub url: String,
+    pub title: Option<String>,
+    pub sender: String,
+    pub timestamp_secs: i64,
+    pub status: ReviewStatus,
+    pub has_approved_reply: bool,
+    pub has_changes_requested_reply: bool,
+    pub decision_by: Option<String>,
+}
+
+impl ReviewPost {
+    pub fn key(&self) -> PrKey {
+        (self.owner.clone(), self.url_repository.clone(), self.number)
+    }
+
+    pub fn reference(&self) -> String {
+        format!("{}/{}#{}", self.owner, self.repository, self.number)
+    }
+
+    pub fn display_title(&self) -> &str {
+        self.title.as_deref().unwrap_or("—")
+    }
+
+    pub fn search_label(&self) -> String {
+        format!(
+            "{} {} {} {} {}",
+            self.repository,
+            self.number,
+            self.sender,
+            self.display_title(),
+            self.url
+        )
+    }
+
+    pub fn status_text(&self) -> String {
+        match self.status {
+            ReviewStatus::ToBeReviewed => "Not cleared yet".to_string(),
+            ReviewStatus::Approved => match &self.decision_by {
+                Some(by) => format!("{APPROVED_REPLY} ({by})"),
+                None => APPROVED_REPLY.to_string(),
+            },
+            ReviewStatus::ChangesRequested => match &self.decision_by {
+                Some(by) => format!("Changes requested ({by})"),
+                None => "Changes requested".to_string(),
+            },
+        }
+    }
+}
+
+pub struct ReviewData {
+    pub group_name: String,
+    pub posts: Vec<ReviewPost>,
+}
+
+pub fn run() -> Result<()> {
+    let target_group_label = whatsapp::decode_group_name(TARGET_TECH_GROUP);
+    let session_holder: Arc<Mutex<Option<ReviewSession>>> = Arc::new(Mutex::new(None));
+    let title_cache: TitleCache = Arc::new(Mutex::new(
+        whatsapp::db_path()
+            .map(|db| DiskTitleCache::load(pr_titles_cache_path(&db)))
+            .unwrap_or_default(),
+    ));
+    let (live_tx, live_rx) = mpsc::channel::<ReviewData>();
+
+    let load: tui::LoadReviewFn = {
+        let session_holder = Arc::clone(&session_holder);
+        let title_cache = Arc::clone(&title_cache);
+        Arc::new(move || {
+            let mut session = whatsapp::open_review_session(TARGET_TECH_GROUP)?;
+            let initial = build_review_data(&session.initial, &title_cache);
+
+            // forward live/history snapshots from the WhatsApp worker to the TUI,
+            // hydrating any newly discovered PR titles through the cache.
+            let (dummy_tx, updates_rx) = mpsc::channel();
+            drop(dummy_tx);
+            let worker_rx = std::mem::replace(&mut session.updates_rx, updates_rx);
+            let forward_tx = live_tx.clone();
+            let forward_cache = Arc::clone(&title_cache);
+            thread::spawn(move || {
+                while let Ok(snapshot) = worker_rx.recv() {
+                    let data = build_review_data(&snapshot, &forward_cache);
+                    if forward_tx.send(data).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            *session_holder
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session);
+            Ok(initial)
+        })
+    };
+
+    let fetch_older: tui::FetchOlderFn = {
+        let session_holder = Arc::clone(&session_holder);
+        Arc::new(move || {
+            let guard = session_holder
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let session = guard
+                .as_ref()
+                .context("WhatsApp session is not connected")?;
+            session.fetch_older_history()
+        })
+    };
+
+    let reply: tui::ReplyFn = {
+        let session_holder = Arc::clone(&session_holder);
+        Arc::new(move |post, reply_text| {
+            let guard = session_holder
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let session = guard
+                .as_ref()
+                .context("WhatsApp session is not connected")?;
+            session.reply_to_message(ReplyRequest {
+                target_message_id: post.message_id.clone(),
+                target_sender_jid: post.sender_jid.clone(),
+                target_from_me: post.from_me,
+                target_text: post.raw_text.clone(),
+                reply_text: reply_text.to_string(),
+            })
+        })
+    };
+
+    let open: tui::OpenFn =
+        Arc::new(|url| open::that(url).context("failed to open the pull request in your browser"));
+
+    let outcome = tui::run_review_tui(&target_group_label, load, fetch_older, live_rx, reply, open);
+
+    // drop the live WhatsApp session so SQLite, contacts, and group messages flush cleanly.
+    drop(
+        session_holder
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take(),
+    );
+
+    match outcome? {
+        tui::ReviewOutcome::Done(opened) => {
+            match opened.as_slice() {
+                [] => {}
+                [url] => cliclack::log::success(format!("opened {url}"))?,
+                urls => cliclack::log::success(format!("opened {} pull requests", urls.len()))?,
+            }
+            Ok(())
+        }
+        tui::ReviewOutcome::Failed(error) => Err(error),
+    }
+}
+
+fn build_review_data(snapshot: &ReviewSnapshot, title_cache: &TitleCache) -> ReviewData {
+    let mut posts = collect_review_posts(&snapshot.messages, &snapshot.senders);
+    hydrate_pr_titles(&mut posts, title_cache);
+    ReviewData {
+        group_name: snapshot.group_name.clone(),
+        posts,
+    }
+}
+
+fn hydrate_pr_titles(posts: &mut [ReviewPost], title_cache: &TitleCache) {
+    hydrate_pr_titles_using(posts, title_cache, fetch_titles_with_github_token);
+}
+
+fn hydrate_pr_titles_using<F>(posts: &mut [ReviewPost], title_cache: &TitleCache, fetch: F)
+where
+    F: FnOnce(&[PrKey]) -> Result<HashMap<PrKey, String>>,
+{
+    let missing: Vec<PrKey> = {
+        let cache = title_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut seen = HashSet::new();
+        posts
+            .iter()
+            .map(ReviewPost::key)
+            .filter(|key| !cache.contains(key) && seen.insert(key.clone()))
+            .collect()
+    };
+
+    if !missing.is_empty()
+        && let Ok(fetched) = fetch(&missing)
+        && !fetched.is_empty()
+    {
+        let mut cache = title_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (key, title) in fetched {
+            cache.insert(&key, title);
+        }
+        cache.save_if_dirty();
+    }
+
+    let cache = title_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for post in posts.iter_mut() {
+        if let Some(title) = cache.get(&post.key()) {
+            post.title = Some(title.to_string());
+        }
+    }
+}
+
+fn fetch_titles_with_github_token(prs: &[PrKey]) -> Result<HashMap<PrKey, String>> {
+    let Some(token) = github_auth::access_token()? else {
+        return Ok(HashMap::new());
+    };
+
+    match pulls::fetch_pull_request_titles(&token, prs) {
+        Ok(titles) => Ok(titles),
+        Err(error) if github::is_unauthorized(&error) => {
+            let Some(fresh_token) = github_auth::refresh_access_token(&token)? else {
+                return Ok(HashMap::new());
+            };
+            pulls::fetch_pull_request_titles(&fresh_token, prs)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedReviewRequest {
+    owner: String,
+    repository: String,
+    url_repository: String,
+    number: u64,
+    url: String,
+}
+
+fn parse_pr_review_message(text: &str) -> Option<ParsedReviewRequest> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    if lines.first().copied() != Some(REVIEW_HEADER) {
+        return None;
+    }
+
+    let mut bold_repo: Option<&str> = None;
+    let mut pr_parts: Option<(String, String, u64)> = None;
+
+    for &line in &lines[1..] {
+        if pr_parts.is_none()
+            && let Some(parsed) = extract_github_pr_url(line)
+        {
+            pr_parts = Some(parsed);
+            break;
+        }
+        if bold_repo.is_none()
+            && let Some(stripped) = line.strip_prefix('*').and_then(|s| s.strip_suffix('*'))
+        {
+            let trimmed = stripped.trim();
+            if !trimmed.is_empty() && !trimmed.contains('*') {
+                bold_repo = Some(trimmed);
+            }
+        }
+    }
+
+    let (owner, url_repository, number) = pr_parts?;
+    let repository = bold_repo
+        .map(str::to_string)
+        .unwrap_or_else(|| url_repository.clone());
+    let url = format!("https://github.com/{owner}/{url_repository}/pull/{number}");
+
+    Some(ParsedReviewRequest {
+        owner,
+        repository,
+        url_repository,
+        number,
+        url,
+    })
+}
+
+fn extract_github_pr_url(line: &str) -> Option<(String, String, u64)> {
+    for token in line.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| matches!(c, '<' | '>' | '(' | ')' | ',' | '.'));
+        let rest = cleaned
+            .strip_prefix("https://github.com/")
+            .or_else(|| cleaned.strip_prefix("http://github.com/"))?;
+        let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
+        if parts.len() >= 4 && parts[2] == "pull" {
+            let owner = parts[0].trim();
+            let repo = parts[1].trim();
+            let number_part = parts[3].split(['?', '#']).next().unwrap_or(parts[3]);
+            if !owner.is_empty()
+                && !repo.is_empty()
+                && let Ok(number) = number_part.parse::<u64>()
+            {
+                return Some((owner.to_string(), repo.to_string(), number));
+            }
+        }
+    }
+    None
+}
+
+enum DecisionKind {
+    Approved,
+    ChangesRequested,
+}
+
+fn classify_reply(text: &str) -> Option<DecisionKind> {
+    match text.trim() {
+        APPROVED_REPLY => Some(DecisionKind::Approved),
+        CHANGES_REQUESTED_REPLY => Some(DecisionKind::ChangesRequested),
+        _ => None,
+    }
+}
+
+pub fn collect_review_posts(
+    messages: &[StoredGroupMessage],
+    senders: &SenderDirectory,
+) -> Vec<ReviewPost> {
+    let mut ordered: Vec<&StoredGroupMessage> = messages.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.timestamp_secs
+            .cmp(&b.timestamp_secs)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut posts: Vec<ReviewPost> = Vec::new();
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
+
+    for msg in &ordered {
+        if let Some(parsed) = parse_pr_review_message(&msg.text) {
+            let idx = posts.len();
+            index_by_id.insert(msg.id.clone(), idx);
+            posts.push(ReviewPost {
+                message_id: msg.id.clone(),
+                raw_text: msg.text.clone(),
+                sender_jid: msg.sender_jid.clone(),
+                from_me: msg.from_me,
+                owner: parsed.owner,
+                repository: parsed.repository,
+                url_repository: parsed.url_repository,
+                number: parsed.number,
+                url: parsed.url,
+                title: None,
+                sender: senders.resolve(msg),
+                timestamp_secs: msg.timestamp_secs,
+                status: ReviewStatus::ToBeReviewed,
+                has_approved_reply: false,
+                has_changes_requested_reply: false,
+                decision_by: None,
+            });
+        }
+    }
+
+    for msg in &ordered {
+        let Some(decision) = classify_reply(&msg.text) else {
+            continue;
+        };
+
+        let target_idx = msg
+            .reply_to_id
+            .as_deref()
+            .and_then(|id| index_by_id.get(id).copied())
+            .or_else(|| {
+                let quoted = msg.quoted_text.as_deref()?;
+                let parsed = parse_pr_review_message(quoted)?;
+                posts
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, post)| {
+                        post.url == parsed.url && post.timestamp_secs <= msg.timestamp_secs
+                    })
+                    .map(|(idx, _)| idx)
+            });
+
+        let Some(idx) = target_idx else {
+            continue;
+        };
+
+        let post = &mut posts[idx];
+        match decision {
+            DecisionKind::Approved => {
+                post.has_approved_reply = true;
+                post.status = ReviewStatus::Approved;
+                post.decision_by = Some(senders.resolve(msg));
+            }
+            DecisionKind::ChangesRequested => {
+                post.has_changes_requested_reply = true;
+                post.status = ReviewStatus::ChangesRequested;
+                post.decision_by = Some(senders.resolve(msg));
+            }
+        }
+    }
+
+    // newest PR review posts first.
+    posts.sort_by(|a, b| {
+        b.timestamp_secs
+            .cmp(&a.timestamp_secs)
+            .then_with(|| b.message_id.cmp(&a.message_id))
+    });
+    posts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(
+        id: &str,
+        sender: &str,
+        ts: i64,
+        text: &str,
+        reply_to: Option<&str>,
+    ) -> StoredGroupMessage {
+        StoredGroupMessage {
+            id: id.to_string(),
+            chat_jid: "1203630001@g.us".to_string(),
+            sender_jid: Some(format!("{sender}@s.whatsapp.net")),
+            sender_alt_jid: None,
+            push_name: Some(sender.to_string()),
+            from_me: false,
+            timestamp_secs: ts,
+            text: text.to_string(),
+            reply_to_id: reply_to.map(str::to_string),
+            quoted_text: None,
+        }
+    }
+
+    #[test]
+    fn parses_pr_review_messages_with_or_without_mentions_and_title() {
+        let with_mentions = "*REQUEST FOR PR REVIEW*\n\n*surveys-page*\n\nhttps://github.com/introbotai/surveys-page/pull/11\n\n@919381882252 @919921318237";
+        let parsed = parse_pr_review_message(with_mentions).expect("should parse with mentions");
+        assert_eq!(parsed.owner, "introbotai");
+        assert_eq!(parsed.repository, "surveys-page");
+        assert_eq!(parsed.number, 11);
+        assert_eq!(
+            parsed.url,
+            "https://github.com/introbotai/surveys-page/pull/11"
+        );
+
+        let without_mentions =
+            "*REQUEST FOR PR REVIEW*\n\n*vosh*\n\nhttps://github.com/vsnthdev/vosh/pull/42";
+        let parsed =
+            parse_pr_review_message(without_mentions).expect("should parse without mentions");
+        assert_eq!(parsed.repository, "vosh");
+        assert_eq!(parsed.number, 42);
+
+        let with_title = "*REQUEST FOR PR REVIEW*\n\n*surveys-page*\n\nAdded adaptive views\n\nhttps://github.com/introbotai/surveys-page/pull/12 ";
+        let parsed = parse_pr_review_message(with_title).expect("should parse with title");
+        assert_eq!(parsed.number, 12);
+
+        let unrelated = "Hey check out https://github.com/introbotai/surveys-page/pull/11";
+        assert!(parse_pr_review_message(unrelated).is_none());
+    }
+
+    #[test]
+    fn classifies_to_be_reviewed_approved_and_changes_requested_replies() {
+        let pr1_text = "*REQUEST FOR PR REVIEW*\n\n*cluster-admin*\n\nhttps://github.com/introbotai/cluster-admin/pull/416\n\n@919381882252";
+        let pr2_text = "*REQUEST FOR PR REVIEW*\n\n*surveys-page*\n\nhttps://github.com/introbotai/surveys-page/pull/11\n\n@919921318237";
+        let pr3_text = "*REQUEST FOR PR REVIEW*\n\n*zyntra*\n\nhttps://github.com/introbotai/zyntra/pull/14\n\n@919381882252";
+        let pr4_text = "*REQUEST FOR PR REVIEW*\n\n*api-exhibitors*\n\nhttps://github.com/introbotai/api-exhibitors/pull/30\n\n@919381882252";
+
+        let messages = vec![
+            msg("m1", "Tanisheesh", 100, pr1_text, None),
+            msg("m2", "Vallabh", 200, pr2_text, None),
+            msg("m3", "Vegito", 300, pr3_text, None),
+            msg("m4", "Vasanth", 400, pr4_text, None),
+            msg("r0", "Mayur", 150, "looks good almost", Some("m1")),
+            msg("r1", "Vasanth", 250, APPROVED_REPLY, Some("m2")),
+            msg("r2", "Mayur", 350, CHANGES_REQUESTED_REPLY, Some("m3")),
+            msg("r3", "Mayur", 420, CHANGES_REQUESTED_REPLY, Some("m4")),
+            msg("r4", "Vasanth", 450, APPROVED_REPLY, Some("m4")),
+        ];
+
+        let posts = collect_review_posts(&messages, &SenderDirectory::default());
+        assert_eq!(posts.len(), 4);
+
+        assert_eq!(posts[0].message_id, "m4");
+        assert_eq!(posts[0].status, ReviewStatus::Approved);
+        assert!(posts[0].has_approved_reply);
+        assert!(posts[0].has_changes_requested_reply);
+        assert_eq!(posts[0].decision_by.as_deref(), Some("Vasanth"));
+
+        assert_eq!(posts[1].message_id, "m3");
+        assert_eq!(posts[1].status, ReviewStatus::ChangesRequested);
+        assert!(!posts[1].has_approved_reply);
+        assert!(posts[1].has_changes_requested_reply);
+        assert_eq!(posts[1].decision_by.as_deref(), Some("Mayur"));
+
+        assert_eq!(posts[2].message_id, "m2");
+        assert_eq!(posts[2].status, ReviewStatus::Approved);
+        assert!(posts[2].has_approved_reply);
+        assert!(!posts[2].has_changes_requested_reply);
+
+        assert_eq!(posts[3].message_id, "m1");
+        assert_eq!(posts[3].sender, "Tanisheesh");
+        assert_eq!(posts[3].status, ReviewStatus::ToBeReviewed);
+        assert!(!posts[3].has_approved_reply);
+        assert!(!posts[3].has_changes_requested_reply);
+    }
+
+    #[test]
+    fn disk_title_cache_persists_and_only_fetches_uncached_prs() {
+        let dir = std::env::temp_dir().join(format!("vosh-titles-cache-{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        let cache_path = dir.join(TITLES_CACHE_FILE);
+
+        let messages = vec![
+            msg(
+                "m1",
+                "Tanisheesh",
+                100,
+                "*REQUEST FOR PR REVIEW*\n\n*surveys-page*\n\nhttps://github.com/introbotai/surveys-page/pull/11",
+                None,
+            ),
+            msg(
+                "m2",
+                "Vallabh",
+                200,
+                "*REQUEST FOR PR REVIEW*\n\n*cluster-admin*\n\nhttps://github.com/introbotai/cluster-admin/pull/416",
+                None,
+            ),
+        ];
+
+        // first run: cache is empty, fetches both PRs and writes them to disk.
+        let cache1 = Arc::new(Mutex::new(DiskTitleCache::load(cache_path.clone())));
+        let mut posts1 = collect_review_posts(&messages[..1], &SenderDirectory::default());
+        hydrate_pr_titles_using(&mut posts1, &cache1, |missing| {
+            assert_eq!(
+                missing,
+                &[("introbotai".to_string(), "surveys-page".to_string(), 11)]
+            );
+            Ok(HashMap::from([(
+                missing[0].clone(),
+                "Added adaptive fullscreen views".to_string(),
+            )]))
+        });
+        assert_eq!(
+            posts1[0].title.as_deref(),
+            Some("Added adaptive fullscreen views")
+        );
+
+        // second run from a freshly loaded disk cache: only fetches the new PR (#416).
+        let cache2 = Arc::new(Mutex::new(DiskTitleCache::load(cache_path.clone())));
+        let mut posts2 = collect_review_posts(&messages, &SenderDirectory::default());
+        let mut fetched_keys = Vec::new();
+        hydrate_pr_titles_using(&mut posts2, &cache2, |missing| {
+            fetched_keys = missing.to_vec();
+            Ok(HashMap::from([(
+                missing[0].clone(),
+                "Show India company ranking completion".to_string(),
+            )]))
+        });
+
+        assert_eq!(
+            fetched_keys,
+            vec![("introbotai".to_string(), "cluster-admin".to_string(), 416)]
+        );
+        assert_eq!(
+            posts2[0].title.as_deref(),
+            Some("Show India company ranking completion")
+        );
+        assert_eq!(
+            posts2[1].title.as_deref(),
+            Some("Added adaptive fullscreen views")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

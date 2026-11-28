@@ -16,19 +16,32 @@ use tokio::sync::{mpsc, oneshot};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore::store::traits::DeviceStore;
-use whatsapp_rust::wacore::types::events::{ConnectFailureReason, ServerAck};
+use whatsapp_rust::wacore::types::events::{ConnectFailureReason, LazyHistorySync, ServerAck};
+use whatsapp_rust::wacore::types::message::AddressingMode;
 use whatsapp_rust::{AppStateResyncMode, GroupOverview, GroupParticipant, UserInfo, WAPatchName};
 
 mod contacts;
+mod messages;
 mod server;
 
 use contacts::{ContactCache, ContactCacheHandler, contacts_path_for, normalize_digits};
+pub use messages::StoredGroupMessage;
+use messages::{
+    MessageCacheHandler, MessageStore, extract_from_history_sync, messages_path_for,
+    remove_messages_file,
+};
 use server::QrServer;
+
+/// hardcoded target WhatsApp tech group name.
+pub const TARGET_TECH_GROUP: &str = "INT:%20Introbot%20Tech%20Team";
 
 const APP_DIR_NAME: &str = "vosh";
 const DB_FILE_NAME: &str = "whatsapp.db";
 const EXISTING_SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 const SEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+const SESSION_READY_TIMEOUT: Duration = Duration::from_secs(10);
+const ON_DEMAND_HISTORY_WAIT: Duration = Duration::from_secs(4);
+const ON_DEMAND_HISTORY_BATCH: i32 = 100;
 const SEND_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTACT_SYNC_TIMEOUT: Duration = Duration::from_secs(12);
 const USER_INFO_TIMEOUT: Duration = Duration::from_secs(8);
@@ -236,6 +249,16 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+pub(super) fn group_subject_matches(subject: &str, target_name: &str) -> bool {
+    let decoded = decode_group_name(target_name);
+    if subject == target_name || subject == decoded {
+        return true;
+    }
+    let subject_norm = subject.trim().to_lowercase();
+    subject_norm == target_name.trim().to_lowercase()
+        || subject_norm == decoded.trim().to_lowercase()
+}
+
 fn find_matching_group(groups: &[GroupOverview], target_name: &str) -> Option<(Jid, String)> {
     let decoded = decode_group_name(target_name);
 
@@ -296,16 +319,25 @@ async fn group_session_worker(
 
     let contacts_path = contacts_path_for(&path);
     let contacts_cache = Arc::new(StdMutex::new(ContactCache::load(&contacts_path)));
+    let messages_path = messages_path_for(&path);
+    let message_store = Arc::new(StdMutex::new(MessageStore::load(&messages_path)));
 
     let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
     let ready_tx = Arc::new(tokio::sync::Mutex::new(Some(ready_tx)));
     let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<ServerAck>();
 
     let tx_for_events = Arc::clone(&ready_tx);
+    let hs_contacts = Arc::clone(&contacts_cache);
+    let hs_messages = Arc::clone(&message_store);
+    let hs_target_name = target_group_name.clone();
     let bot = match Bot::builder()
         .with_backend(store)
-        .skip_history_sync()
         .with_event_handler(ContactCacheHandler::new(Arc::clone(&contacts_cache)))
+        .with_event_handler(MessageCacheHandler::new(
+            Arc::clone(&message_store),
+            Arc::clone(&contacts_cache),
+            None,
+        ))
         .on_event_for(
             &[
                 EventKind::Connected,
@@ -313,10 +345,14 @@ async fn group_session_worker(
                 EventKind::LoggedOut,
                 EventKind::ConnectFailure,
                 EventKind::ServerAck,
+                EventKind::HistorySync,
             ],
             move |event, _client| {
                 let ready_holder = Arc::clone(&tx_for_events);
                 let ack_tx = ack_tx.clone();
+                let hs_contacts = Arc::clone(&hs_contacts);
+                let hs_messages = Arc::clone(&hs_messages);
+                let hs_target_name = hs_target_name.clone();
                 async move {
                     match &*event {
                         Event::Connected(_) => {
@@ -355,6 +391,15 @@ async fn group_session_worker(
                         Event::ServerAck(ack) => {
                             let _ = ack_tx.send(ack.clone());
                         }
+                        Event::HistorySync(lazy) => {
+                            ingest_history_sync(
+                                lazy,
+                                None,
+                                &hs_target_name,
+                                &hs_messages,
+                                &hs_contacts,
+                            );
+                        }
                         _ => {}
                     }
                 }
@@ -392,6 +437,7 @@ async fn group_session_worker(
 
     if let Err(error) = connect_result {
         save_contacts_best_effort(&contacts_cache, &contacts_path);
+        save_messages_best_effort(&message_store, &messages_path);
         drop(client);
         shutdown_bot(handle, handle_completed, store_release).await;
         let _ = init_tx.send(Err(error));
@@ -400,9 +446,10 @@ async fn group_session_worker(
 
     let load_result = load_group_members(&client, &contacts_cache, &target_group_name).await;
     save_contacts_best_effort(&contacts_cache, &contacts_path);
+    save_messages_best_effort(&message_store, &messages_path);
 
     let (group_jid, group_name) = match load_result {
-        Ok((group_jid, group_name, members)) => {
+        Ok((group_jid, group_name, _addressing_mode, members)) => {
             if init_tx.send(Ok((group_name.clone(), members))).is_err() {
                 drop(client);
                 shutdown_bot(handle, handle_completed, store_release).await;
@@ -444,13 +491,16 @@ async fn group_session_worker(
             &group_name,
             &base_texts,
             &mentions,
+            &message_store,
         )
         .await;
         save_contacts_best_effort(&contacts_cache, &contacts_path);
+        save_messages_best_effort(&message_store, &messages_path);
         let _ = reply_tx.send(send_result);
     }
 
     save_contacts_best_effort(&contacts_cache, &contacts_path);
+    save_messages_best_effort(&message_store, &messages_path);
     drop(client);
     shutdown_bot(handle, handle_completed, store_release).await;
 }
@@ -459,7 +509,7 @@ async fn load_group_members(
     client: &Arc<Client>,
     contacts_cache: &Arc<StdMutex<ContactCache>>,
     target_group_name: &str,
-) -> Result<(Jid, String, Vec<GroupMember>)> {
+) -> Result<(Jid, String, AddressingMode, Vec<GroupMember>)> {
     // if we don't have a cached address book yet (e.g. session paired before
     // contact caching was added), ask WhatsApp for a snapshot of the contacts
     // app-state collection once. The inline ContactCacheHandler populates
@@ -557,7 +607,7 @@ async fn load_group_members(
         &self_push_name,
     );
 
-    Ok((group_jid, group_name, members))
+    Ok((group_jid, group_name, metadata.addressing_mode, members))
 }
 
 async fn send_group_messages_with_mentions(
@@ -567,15 +617,27 @@ async fn send_group_messages_with_mentions(
     group_name: &str,
     base_texts: &[String],
     mentions: &[GroupMember],
+    message_store: &Arc<StdMutex<MessageStore>>,
 ) -> Result<SentGroupMessage> {
+    let chat_jid_str = group_jid.to_non_ad().to_string();
+    let own_sender_jid = client
+        .pn()
+        .or_else(|| client.lid())
+        .map(|jid| jid.to_non_ad().to_string());
+    let own_push_name = {
+        let name = client.push_name();
+        let trimmed = name.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+
     for base_text in base_texts {
         let (text, mentioned_jids) = build_mention_message(base_text, mentions);
         let message = if mentioned_jids.is_empty() {
-            wa::Message::text(text)
+            wa::Message::text(text.clone())
         } else {
             let mut context = wa::ContextInfo::default();
             context.mentioned_jid = mentioned_jids;
-            wa::Message::text_with_context(text, context)
+            wa::Message::text_with_context(text.clone(), context)
         };
 
         let sent = client
@@ -586,6 +648,7 @@ async fn send_group_messages_with_mentions(
             })?;
 
         let sent_id = sent.message_id.as_str();
+        let mut confirmed_ts = chrono::Utc::now().timestamp();
         if let Ok(ack_result) = tokio::time::timeout(SEND_ACK_TIMEOUT, async {
             while let Some(ack) = ack_rx.recv().await {
                 if ack.id == sent_id {
@@ -593,6 +656,9 @@ async fn send_group_messages_with_mentions(
                         return Err(anyhow::anyhow!(
                             "WhatsApp rejected the message to \"{group_name}\" (error {error_code})"
                         ));
+                    }
+                    if let Some(ts) = ack.timestamp {
+                        confirmed_ts = ts.timestamp();
                     }
                     return Ok(());
                 }
@@ -603,6 +669,23 @@ async fn send_group_messages_with_mentions(
         {
             ack_result?;
         }
+
+        // record our own sent PR review message locally so `vosh review` sees it immediately.
+        message_store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .upsert(StoredGroupMessage {
+                id: sent_id.to_string(),
+                chat_jid: chat_jid_str.clone(),
+                sender_jid: own_sender_jid.clone(),
+                sender_alt_jid: client.lid().map(|jid| jid.to_non_ad().to_string()),
+                push_name: own_push_name.clone(),
+                from_me: true,
+                timestamp_secs: confirmed_ts,
+                text,
+                reply_to_id: None,
+                quoted_text: None,
+            });
     }
 
     let mentioned_names = mentions
@@ -798,6 +881,779 @@ fn save_contacts_best_effort(cache: &Arc<StdMutex<ContactCache>>, path: &Path) {
     let _ = guard.save_if_dirty(path);
 }
 
+fn save_messages_best_effort(store: &Arc<StdMutex<MessageStore>>, path: &Path) {
+    let mut guard = store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _ = guard.save_if_dirty(path);
+}
+
+fn ingest_history_sync(
+    lazy: &LazyHistorySync,
+    target_chat_jid: Option<&str>,
+    target_group_name: &str,
+    message_store: &Arc<StdMutex<MessageStore>>,
+    contacts_cache: &Arc<StdMutex<ContactCache>>,
+) -> usize {
+    let extracted = {
+        let mut contacts = contacts_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        extract_from_history_sync(lazy, target_chat_jid, target_group_name, &mut contacts)
+    };
+
+    if extracted.is_empty() {
+        return 0;
+    }
+
+    let mut store = message_store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut changed = 0;
+    for message in extracted {
+        if store.upsert(message) {
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// maps participant JIDs, phone numbers, and LIDs to human-readable display
+/// names for resolving message authors in `vosh review`.
+#[derive(Debug, Clone, Default)]
+pub struct SenderDirectory {
+    by_jid: HashMap<String, String>,
+    by_phone: HashMap<String, String>,
+    by_lid: HashMap<String, String>,
+    self_name: Option<String>,
+}
+
+impl SenderDirectory {
+    fn build(
+        members: &[GroupMember],
+        cache: &ContactCache,
+        self_pn: Option<&Jid>,
+        self_lid: Option<&Jid>,
+        self_push_name: &str,
+    ) -> Self {
+        let mut dir = Self::default();
+
+        for member in members {
+            dir.by_jid
+                .insert(member.mention_jid.clone(), member.display_name.clone());
+            if let Some(phone) = member.phone.as_deref().and_then(normalize_digits) {
+                dir.by_phone.insert(phone, member.display_name.clone());
+            }
+            if let Some((local, domain)) = member.mention_jid.split_once('@')
+                && (domain == "lid" || domain == "hosted.lid")
+            {
+                dir.by_lid
+                    .insert(local.to_string(), member.display_name.clone());
+            }
+        }
+
+        let self_pn_digits = self_pn.and_then(|jid| normalize_digits(&jid.user));
+        let self_lid_user = self_lid.map(|jid| jid.user.as_str());
+        let resolved_self = cache
+            .name_for(self_pn_digits.as_deref(), self_lid_user)
+            .map(str::to_string)
+            .or_else(|| {
+                let trimmed = self_push_name.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            })
+            .or_else(|| self_pn_digits.as_ref().map(|digits| format!("+{digits}")));
+        dir.self_name = resolved_self;
+
+        if let Some(name) = dir.self_name.clone() {
+            if let Some(pn) = self_pn {
+                dir.by_jid
+                    .entry(pn.to_non_ad().to_string())
+                    .or_insert_with(|| name.clone());
+                if let Some(digits) = normalize_digits(&pn.user) {
+                    dir.by_phone.entry(digits).or_insert_with(|| name.clone());
+                }
+            }
+            if let Some(lid) = self_lid {
+                dir.by_jid
+                    .entry(lid.to_non_ad().to_string())
+                    .or_insert_with(|| name.clone());
+                dir.by_lid.entry(lid.user.to_string()).or_insert(name);
+            }
+        }
+
+        dir
+    }
+
+    pub fn resolve(&self, message: &StoredGroupMessage) -> String {
+        if let Some(jid) = &message.sender_jid
+            && let Some(name) = self.lookup_jid_str(jid)
+        {
+            return name.to_string();
+        }
+        if let Some(alt) = &message.sender_alt_jid
+            && let Some(name) = self.lookup_jid_str(alt)
+        {
+            return name.to_string();
+        }
+        if message.from_me
+            && let Some(name) = &self.self_name
+        {
+            return name.clone();
+        }
+        if let Some(push) = message
+            .push_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return push.to_string();
+        }
+        if let Some(jid) = message
+            .sender_alt_jid
+            .as_deref()
+            .or(message.sender_jid.as_deref())
+        {
+            let local = jid.split('@').next().unwrap_or(jid);
+            if jid.ends_with("@s.whatsapp.net") || jid.ends_with("@hosted") {
+                return format!("+{local}");
+            }
+            return format!("@{local}");
+        }
+        if message.from_me {
+            "You".to_string()
+        } else {
+            "Unknown".to_string()
+        }
+    }
+
+    fn lookup_jid_str(&self, raw: &str) -> Option<&str> {
+        if let Some(name) = self.by_jid.get(raw) {
+            return Some(name.as_str());
+        }
+        let (local, domain) = raw.split_once('@')?;
+        let base = local.split(':').next().unwrap_or(local);
+        if domain == "lid" || domain == "hosted.lid" {
+            return self.by_lid.get(base).map(String::as_str);
+        }
+        if let Some(digits) = normalize_digits(base) {
+            if let Some(name) = self.by_phone.get(&digits) {
+                return Some(name.as_str());
+            }
+            if digits.len() >= 10 {
+                let tail = &digits[digits.len() - 10..];
+                if let Some((_, name)) = self
+                    .by_phone
+                    .iter()
+                    .find(|(stored, _)| stored.ends_with(tail) || tail.ends_with(stored.as_str()))
+                {
+                    return Some(name.as_str());
+                }
+            }
+        }
+        None
+    }
+}
+
+/// snapshot of the tech group's messages and sender names for `vosh review`.
+#[derive(Debug, Clone)]
+pub struct ReviewSnapshot {
+    pub group_name: String,
+    pub messages: Vec<StoredGroupMessage>,
+    pub senders: SenderDirectory,
+}
+
+/// parameters for sending a quoted WhatsApp reply to a group message.
+#[derive(Debug, Clone)]
+pub struct ReplyRequest {
+    pub target_message_id: String,
+    pub target_sender_jid: Option<String>,
+    pub target_from_me: bool,
+    pub target_text: String,
+    pub reply_text: String,
+}
+
+/// builds a WhatsApp `ExtendedTextMessage` quoting `target_message_id` and
+/// `target_text` so clients render a native swipe-reply bubble in the group.
+pub fn build_reply_message(
+    target_message_id: &str,
+    participant_jid: Option<String>,
+    target_text: &str,
+    reply_text: &str,
+) -> wa::Message {
+    let mut context = wa::ContextInfo::default();
+    context.stanza_id = Some(target_message_id.to_string());
+    context.participant = participant_jid;
+    context.quoted_message = whatsapp_rust::buffa::MessageField::from_box(
+        wa::Message::text(target_text).prepare_for_quote(),
+    );
+    wa::Message::text_with_context(reply_text, context)
+}
+
+enum ReviewCommand {
+    FetchOlder {
+        reply_tx: std_mpsc::Sender<Result<usize>>,
+    },
+    Reply {
+        request: ReplyRequest,
+        reply_tx: std_mpsc::Sender<Result<()>>,
+    },
+}
+
+/// live WhatsApp session for `vosh review` that keeps streaming live messages
+/// and history sync updates while supporting on-demand older history pulls and
+/// quoted replies.
+pub struct ReviewSession {
+    pub initial: ReviewSnapshot,
+    pub updates_rx: std_mpsc::Receiver<ReviewSnapshot>,
+    cmd_tx: Option<mpsc::UnboundedSender<ReviewCommand>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl ReviewSession {
+    /// requests an older batch of messages for the tech group from the primary
+    /// phone via PDO `fetch_message_history`, returning how many new messages landed.
+    pub fn fetch_older_history(&self) -> Result<usize> {
+        let cmd_tx = self
+            .cmd_tx
+            .as_ref()
+            .context("WhatsApp session is no longer active")?;
+        let (reply_tx, reply_rx) = std_mpsc::channel();
+        cmd_tx
+            .send(ReviewCommand::FetchOlder { reply_tx })
+            .map_err(|_| anyhow::anyhow!("WhatsApp session closed before fetching history"))?;
+
+        reply_rx
+            .recv()
+            .context("WhatsApp session terminated while fetching older history")?
+    }
+
+    /// sends a quoted reply to a PR review message in the tech group, waits for
+    /// server confirmation, persists it locally, and emits a refreshed snapshot.
+    pub fn reply_to_message(&self, request: ReplyRequest) -> Result<()> {
+        let cmd_tx = self
+            .cmd_tx
+            .as_ref()
+            .context("WhatsApp session is no longer active")?;
+        let (reply_tx, reply_rx) = std_mpsc::channel();
+        cmd_tx
+            .send(ReviewCommand::Reply { request, reply_tx })
+            .map_err(|_| anyhow::anyhow!("WhatsApp session closed before sending reply"))?;
+
+        reply_rx
+            .recv()
+            .context("WhatsApp session terminated while sending reply")?
+    }
+}
+
+impl Drop for ReviewSession {
+    fn drop(&mut self) {
+        self.cmd_tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// connects to WhatsApp, drains offline/history messages for `target_group_name`,
+/// resolves member display names, and returns a live [`ReviewSession`].
+pub fn open_review_session(target_group_name: &str) -> Result<ReviewSession> {
+    let path = db_path()?;
+    if !path.exists() {
+        bail!("you're not authenticated with WhatsApp, run `vosh login whatsapp` first");
+    }
+
+    let target = target_group_name.to_string();
+    let (init_tx, init_rx) = std_mpsc::channel::<Result<ReviewSnapshot>>();
+    let (updates_tx, updates_rx) = std_mpsc::channel::<ReviewSnapshot>();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ReviewCommand>();
+
+    let worker = thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let _ = init_tx.send(
+                    Err(error).context("failed to initialize async runtime for WhatsApp review"),
+                );
+                return;
+            }
+        };
+        runtime.block_on(review_session_worker(
+            path, target, init_tx, updates_tx, cmd_rx,
+        ));
+    });
+
+    match init_rx
+        .recv()
+        .context("WhatsApp worker exited before loading tech group messages")?
+    {
+        Ok(initial) => Ok(ReviewSession {
+            initial,
+            updates_rx,
+            cmd_tx: Some(cmd_tx),
+            worker: Some(worker),
+        }),
+        Err(error) => {
+            drop(cmd_tx);
+            let _ = worker.join();
+            Err(error)
+        }
+    }
+}
+
+async fn review_session_worker(
+    path: PathBuf,
+    target_group_name: String,
+    init_tx: std_mpsc::Sender<Result<ReviewSnapshot>>,
+    updates_tx: std_mpsc::Sender<ReviewSnapshot>,
+    mut cmd_rx: mpsc::UnboundedReceiver<ReviewCommand>,
+) {
+    let store = match open_store(&path).await {
+        Ok(store) => store,
+        Err(error) => {
+            let _ = init_tx.send(Err(error));
+            return;
+        }
+    };
+
+    match has_stored_session(&store).await {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = init_tx.send(Err(anyhow::anyhow!(
+                "you're not authenticated with WhatsApp, run `vosh login whatsapp` first"
+            )));
+            return;
+        }
+        Err(error) => {
+            let _ = init_tx.send(Err(error));
+            return;
+        }
+    }
+
+    let contacts_path = contacts_path_for(&path);
+    let contacts_cache = Arc::new(StdMutex::new(ContactCache::load(&contacts_path)));
+    let messages_path = messages_path_for(&path);
+    let message_store = Arc::new(StdMutex::new(MessageStore::load(&messages_path)));
+    let resolved_group_jid: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
+    let ready_tx = Arc::new(tokio::sync::Mutex::new(Some(ready_tx)));
+    let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<ServerAck>();
+    let (change_tx, mut change_rx) = mpsc::unbounded_channel::<()>();
+    let (on_demand_tx, mut on_demand_rx) = mpsc::unbounded_channel::<Option<String>>();
+
+    let notify_change: Arc<dyn Fn() + Send + Sync> = {
+        let change_tx = change_tx.clone();
+        Arc::new(move || {
+            let _ = change_tx.send(());
+        })
+    };
+
+    let tx_for_events = Arc::clone(&ready_tx);
+    let hs_contacts = Arc::clone(&contacts_cache);
+    let hs_messages = Arc::clone(&message_store);
+    let hs_group_jid = Arc::clone(&resolved_group_jid);
+    let hs_target_name = target_group_name.clone();
+    let hs_change_tx = change_tx.clone();
+    let hs_on_demand_tx = on_demand_tx.clone();
+
+    let bot = match Bot::builder()
+        .with_backend(store)
+        .with_event_handler(ContactCacheHandler::new(Arc::clone(&contacts_cache)))
+        .with_event_handler(MessageCacheHandler::new(
+            Arc::clone(&message_store),
+            Arc::clone(&contacts_cache),
+            Some(notify_change),
+        ))
+        .on_event_for(
+            &[
+                EventKind::Connected,
+                EventKind::PairingQrCode,
+                EventKind::LoggedOut,
+                EventKind::ConnectFailure,
+                EventKind::HistorySync,
+                EventKind::ServerAck,
+            ],
+            move |event, _client| {
+                let ready_holder = Arc::clone(&tx_for_events);
+                let ack_tx = ack_tx.clone();
+                let hs_contacts = Arc::clone(&hs_contacts);
+                let hs_messages = Arc::clone(&hs_messages);
+                let hs_group_jid = Arc::clone(&hs_group_jid);
+                let hs_target_name = hs_target_name.clone();
+                let hs_change_tx = hs_change_tx.clone();
+                let hs_on_demand_tx = hs_on_demand_tx.clone();
+                async move {
+                    match &*event {
+                        Event::Connected(_) => {
+                            if let Some(tx) = ready_holder.lock().await.take() {
+                                let _ = tx.send(Ok(()));
+                            }
+                        }
+                        Event::PairingQrCode(_) | Event::LoggedOut(_) => {
+                            if let Some(tx) = ready_holder.lock().await.take() {
+                                let _ = tx.send(Err(anyhow::anyhow!(
+                                    "your WhatsApp session expired, run `vosh login whatsapp` again"
+                                )));
+                            }
+                        }
+                        Event::ConnectFailure(failure) => {
+                            let error = match failure.reason {
+                                ConnectFailureReason::LoggedOut
+                                | ConnectFailureReason::UnknownLogout
+                                | ConnectFailureReason::ClientUnknown
+                                | ConnectFailureReason::NotFound => anyhow::anyhow!(
+                                    "your WhatsApp session expired, run `vosh login whatsapp` again"
+                                ),
+                                other => {
+                                    let detail = failure
+                                        .message
+                                        .as_deref()
+                                        .map(|m| format!("{other:?}: {m}"))
+                                        .unwrap_or_else(|| format!("{other:?}"));
+                                    anyhow::anyhow!("failed to connect to WhatsApp ({detail})")
+                                }
+                            };
+                            if let Some(tx) = ready_holder.lock().await.take() {
+                                let _ = tx.send(Err(error));
+                            }
+                        }
+                        Event::ServerAck(ack) => {
+                            let _ = ack_tx.send(ack.clone());
+                        }
+                        Event::HistorySync(lazy) => {
+                            let expected_jid = hs_group_jid
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .clone();
+                            let session_id =
+                                lazy.peer_data_request_session_id().map(str::to_string);
+                            let added = ingest_history_sync(
+                                lazy,
+                                expected_jid.as_deref(),
+                                &hs_target_name,
+                                &hs_messages,
+                                &hs_contacts,
+                            );
+                            if added > 0 {
+                                let _ = hs_change_tx.send(());
+                            }
+                            if session_id.is_some()
+                                || lazy.sync_type()
+                                    == wa::history_sync::HistorySyncType::ON_DEMAND as i32
+                            {
+                                let _ = hs_on_demand_tx.send(session_id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            },
+        )
+        .build()
+        .await
+        .context("failed to initialize WhatsApp client")
+    {
+        Ok(bot) => bot,
+        Err(error) => {
+            let _ = init_tx.send(Err(error));
+            return;
+        }
+    };
+
+    let client = bot.client();
+    let store_release = client.store_release();
+    let mut handle = bot.spawn();
+    let mut handle_completed = false;
+
+    let connect_result = tokio::select! {
+        res = tokio::time::timeout(SEND_CONNECT_TIMEOUT, ready_rx) => {
+            match res {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(_)) => Err(anyhow::anyhow!("WhatsApp connection stopped unexpectedly")),
+                Err(_) => Err(anyhow::anyhow!("timed out connecting to WhatsApp")),
+            }
+        }
+        _ = &mut handle => {
+            handle_completed = true;
+            Err(anyhow::anyhow!("WhatsApp connection closed before connecting"))
+        }
+    };
+
+    if let Err(error) = connect_result {
+        save_contacts_best_effort(&contacts_cache, &contacts_path);
+        save_messages_best_effort(&message_store, &messages_path);
+        drop(client);
+        shutdown_bot(handle, handle_completed, store_release).await;
+        let _ = init_tx.send(Err(error));
+        return;
+    }
+
+    // wait briefly for offline message drain so recent messages arrive before
+    // building the initial list.
+    let _ = client.wait_for_session_ready(SESSION_READY_TIMEOUT).await;
+
+    let load_result = load_group_members(&client, &contacts_cache, &target_group_name).await;
+    let (group_jid, group_name, addressing_mode, members) = match load_result {
+        Ok(tuple) => tuple,
+        Err(error) => {
+            save_contacts_best_effort(&contacts_cache, &contacts_path);
+            save_messages_best_effort(&message_store, &messages_path);
+            drop(client);
+            shutdown_bot(handle, handle_completed, store_release).await;
+            let _ = init_tx.send(Err(error));
+            return;
+        }
+    };
+
+    let group_jid_str = group_jid.to_non_ad().to_string();
+    *resolved_group_jid
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(group_jid_str.clone());
+
+    // pull one on-demand history batch from the primary phone if we have an
+    // anchor message so older PR posts & replies are loaded automatically.
+    let _ = pull_older_history_batch(
+        &client,
+        &group_jid,
+        &group_jid_str,
+        &message_store,
+        &mut on_demand_rx,
+    )
+    .await;
+
+    let build_snapshot = |members: &[GroupMember]| -> ReviewSnapshot {
+        let cache = contacts_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let senders = SenderDirectory::build(
+            members,
+            &cache,
+            client.pn().as_ref(),
+            client.lid().as_ref(),
+            &client.push_name(),
+        );
+        drop(cache);
+
+        let messages = message_store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .messages_for_chat(&group_jid_str);
+        ReviewSnapshot {
+            group_name: group_name.clone(),
+            messages,
+            senders,
+        }
+    };
+
+    save_contacts_best_effort(&contacts_cache, &contacts_path);
+    save_messages_best_effort(&message_store, &messages_path);
+
+    if init_tx.send(Ok(build_snapshot(&members))).is_err() {
+        drop(client);
+        shutdown_bot(handle, handle_completed, store_release).await;
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(ReviewCommand::FetchOlder { reply_tx }) => {
+                        let result = pull_older_history_batch(
+                            &client,
+                            &group_jid,
+                            &group_jid_str,
+                            &message_store,
+                            &mut on_demand_rx,
+                        )
+                        .await;
+                        save_contacts_best_effort(&contacts_cache, &contacts_path);
+                        save_messages_best_effort(&message_store, &messages_path);
+                        let _ = updates_tx.send(build_snapshot(&members));
+                        let _ = reply_tx.send(result);
+                    }
+                    Some(ReviewCommand::Reply { request, reply_tx }) => {
+                        let result = send_group_quoted_reply(
+                            &client,
+                            &mut ack_rx,
+                            &group_jid,
+                            &group_name,
+                            addressing_mode,
+                            &request,
+                            &message_store,
+                        )
+                        .await;
+                        save_contacts_best_effort(&contacts_cache, &contacts_path);
+                        save_messages_best_effort(&message_store, &messages_path);
+                        if result.is_ok() {
+                            let _ = updates_tx.send(build_snapshot(&members));
+                        }
+                        let _ = reply_tx.send(result);
+                    }
+                    None => break,
+                }
+            }
+            changed = change_rx.recv() => {
+                if changed.is_none() {
+                    break;
+                }
+                // coalesce rapid bursts of live/history messages before pushing.
+                while change_rx.try_recv().is_ok() {}
+                save_contacts_best_effort(&contacts_cache, &contacts_path);
+                save_messages_best_effort(&message_store, &messages_path);
+                let _ = updates_tx.send(build_snapshot(&members));
+            }
+            _ = &mut handle => {
+                handle_completed = true;
+                break;
+            }
+        }
+    }
+
+    save_contacts_best_effort(&contacts_cache, &contacts_path);
+    save_messages_best_effort(&message_store, &messages_path);
+    drop(client);
+    shutdown_bot(handle, handle_completed, store_release).await;
+}
+
+async fn pull_older_history_batch(
+    client: &Arc<Client>,
+    group_jid: &Jid,
+    group_jid_str: &str,
+    message_store: &Arc<StdMutex<MessageStore>>,
+    on_demand_rx: &mut mpsc::UnboundedReceiver<Option<String>>,
+) -> Result<usize> {
+    let (before_count, oldest) = {
+        let store = message_store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = store.messages_for_chat(group_jid_str).len();
+        let oldest = store.oldest_for_chat(group_jid_str);
+        (count, oldest)
+    };
+
+    let Some(anchor) = oldest else {
+        return Ok(0);
+    };
+
+    // drain any stale on-demand notifications before issuing a fresh request.
+    while on_demand_rx.try_recv().is_ok() {}
+
+    let request_id = client
+        .fetch_message_history(
+            group_jid,
+            &anchor.id,
+            anchor.from_me,
+            anchor.timestamp_secs.saturating_mul(1000),
+            ON_DEMAND_HISTORY_BATCH,
+        )
+        .await
+        .context("failed to request older messages from your phone")?;
+
+    let _ = tokio::time::timeout(ON_DEMAND_HISTORY_WAIT, async {
+        while let Some(session_id) = on_demand_rx.recv().await {
+            if session_id.as_deref().is_none() || session_id.as_deref() == Some(request_id.as_str())
+            {
+                break;
+            }
+        }
+    })
+    .await;
+
+    let after_count = message_store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .messages_for_chat(group_jid_str)
+        .len();
+    Ok(after_count.saturating_sub(before_count))
+}
+
+async fn send_group_quoted_reply(
+    client: &Arc<Client>,
+    ack_rx: &mut mpsc::UnboundedReceiver<ServerAck>,
+    group_jid: &Jid,
+    group_name: &str,
+    addressing_mode: AddressingMode,
+    request: &ReplyRequest,
+    message_store: &Arc<StdMutex<MessageStore>>,
+) -> Result<()> {
+    let own_jid_for_mode = match addressing_mode {
+        AddressingMode::Lid => client.lid().or_else(|| client.pn()),
+        AddressingMode::Pn => client.pn().or_else(|| client.lid()),
+    }
+    .map(|jid| jid.to_non_ad().to_string());
+
+    let participant = request.target_sender_jid.clone().or_else(|| {
+        request
+            .target_from_me
+            .then(|| own_jid_for_mode.clone())
+            .flatten()
+    });
+
+    let message = build_reply_message(
+        &request.target_message_id,
+        participant,
+        &request.target_text,
+        &request.reply_text,
+    );
+
+    let sent = client
+        .send_message(group_jid.clone(), message)
+        .await
+        .with_context(|| format!("failed to send reply in WhatsApp group \"{group_name}\""))?;
+
+    let sent_id = sent.message_id.as_str();
+    let mut confirmed_ts = chrono::Utc::now().timestamp();
+    if let Ok(ack_result) = tokio::time::timeout(SEND_ACK_TIMEOUT, async {
+        while let Some(ack) = ack_rx.recv().await {
+            if ack.id == sent_id {
+                if let Some(error_code) = ack.error {
+                    return Err(anyhow::anyhow!(
+                        "WhatsApp rejected the reply in \"{group_name}\" (error {error_code})"
+                    ));
+                }
+                if let Some(ts) = ack.timestamp {
+                    confirmed_ts = ts.timestamp();
+                }
+                return Ok(());
+            }
+        }
+        Ok(())
+    })
+    .await
+    {
+        ack_result?;
+    }
+
+    let own_push_name = {
+        let name = client.push_name();
+        let trimmed = name.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+
+    // persist our reply locally so `vosh review` reclassifies the PR immediately.
+    message_store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .upsert(StoredGroupMessage {
+            id: sent_id.to_string(),
+            chat_jid: group_jid.to_non_ad().to_string(),
+            sender_jid: own_jid_for_mode,
+            sender_alt_jid: client.pn().map(|jid| jid.to_non_ad().to_string()),
+            push_name: own_push_name,
+            from_me: true,
+            timestamp_secs: confirmed_ts,
+            text: request.reply_text.clone(),
+            reply_to_id: Some(request.target_message_id.clone()),
+            quoted_text: Some(request.target_text.clone()),
+        });
+
+    Ok(())
+}
+
 /// returns the persistent SQLite database path used to store the WhatsApp session.
 pub fn db_path() -> Result<PathBuf> {
     let base = dirs::data_local_dir()
@@ -820,6 +1676,7 @@ async fn run_async() -> Result<()> {
             SessionCheck::Expired => {
                 remove_db_files(&path)?;
                 contacts::remove_contacts_file(&path);
+                remove_messages_file(&path);
                 open_store(&path).await?
             }
         }
@@ -970,15 +1827,23 @@ async fn login_with_qr(store: SqliteStore, db_path: &Path) -> Result<()> {
 
     let contacts_path = contacts_path_for(db_path);
     let contacts_cache = Arc::new(StdMutex::new(ContactCache::load(&contacts_path)));
+    let messages_path = messages_path_for(db_path);
+    let message_store = Arc::new(StdMutex::new(MessageStore::load(&messages_path)));
 
     let (outcome_tx, outcome_rx) = oneshot::channel::<LoginOutcome>();
     let outcome_tx = Arc::new(tokio::sync::Mutex::new(Some(outcome_tx)));
 
     let tx_for_events = Arc::clone(&outcome_tx);
+    let hs_contacts = Arc::clone(&contacts_cache);
+    let hs_messages = Arc::clone(&message_store);
     let bot = Bot::builder()
         .with_backend(store)
-        .skip_history_sync()
         .with_event_handler(ContactCacheHandler::new(Arc::clone(&contacts_cache)))
+        .with_event_handler(MessageCacheHandler::new(
+            Arc::clone(&message_store),
+            Arc::clone(&contacts_cache),
+            None,
+        ))
         .with_device_props(
             DevicePropsOverride::new()
                 .with_os(device_os_name())
@@ -993,10 +1858,13 @@ async fn login_with_qr(store: SqliteStore, db_path: &Path) -> Result<()> {
                 EventKind::Connected,
                 EventKind::LoggedOut,
                 EventKind::ConnectFailure,
+                EventKind::HistorySync,
             ],
             move |event, client| {
                 let tx_holder = Arc::clone(&tx_for_events);
                 let publisher = publisher.clone();
+                let hs_contacts = Arc::clone(&hs_contacts);
+                let hs_messages = Arc::clone(&hs_messages);
                 async move {
                     match &*event {
                         Event::PairingQrCode(qr) => {
@@ -1035,6 +1903,15 @@ async fn login_with_qr(store: SqliteStore, db_path: &Path) -> Result<()> {
                         Event::Connected(_) => {
                             let account = format_account(client.pn().as_ref(), &client.push_name());
                             send_outcome(&tx_holder, LoginOutcome::Authenticated(account)).await;
+                        }
+                        Event::HistorySync(lazy) => {
+                            ingest_history_sync(
+                                lazy,
+                                None,
+                                TARGET_TECH_GROUP,
+                                &hs_messages,
+                                &hs_contacts,
+                            );
                         }
                         Event::LoggedOut(info) => {
                             send_outcome(
@@ -1088,9 +1965,10 @@ async fn login_with_qr(store: SqliteStore, db_path: &Path) -> Result<()> {
         outcome = outcome_rx => {
             match outcome {
                 Ok(LoginOutcome::Authenticated(account)) => {
-                    // flush contacts and release the SQLite store before signalling
+                    // flush contacts/messages and release the SQLite store before signalling
                     // the browser and exiting so the session is durable.
                     save_contacts_best_effort(&contacts_cache, &contacts_path);
+                    save_messages_best_effort(&message_store, &messages_path);
                     shutdown_bot(handle, false, store_release).await;
                     qr_server.publish_authenticated(account.clone()).await;
                     qr_server.shutdown().await;
@@ -1127,6 +2005,7 @@ async fn login_with_qr(store: SqliteStore, db_path: &Path) -> Result<()> {
 
     qr_server.shutdown().await;
     save_contacts_best_effort(&contacts_cache, &contacts_path);
+    save_messages_best_effort(&message_store, &messages_path);
     shutdown_bot(handle, handle_completed, store_release).await;
     final_result
 }
@@ -1416,5 +2295,31 @@ mod tests {
 
         assert_eq!(members[2].display_name, "Alice");
         assert!(!members[2].default_selected);
+    }
+
+    #[test]
+    fn builds_quoted_reply_message_with_stanza_id_and_participant() {
+        let original =
+            "*REQUEST FOR PR REVIEW*\n\n*vosh*\n\nhttps://github.com/introbotai/vosh/pull/1";
+        let reply = build_reply_message(
+            "ORIG_MSG_ID",
+            Some("919381882252@s.whatsapp.net".to_string()),
+            original,
+            "Cleared for merging ✅",
+        );
+
+        assert_eq!(reply.text_content(), Some("Cleared for merging ✅"));
+        let ctx = reply.context_info().expect("reply should have ContextInfo");
+        assert_eq!(ctx.stanza_id.as_deref(), Some("ORIG_MSG_ID"));
+        assert_eq!(
+            ctx.participant.as_deref(),
+            Some("919381882252@s.whatsapp.net")
+        );
+        assert_eq!(
+            ctx.quoted_message
+                .as_option()
+                .and_then(|q| q.text_content()),
+            Some(original)
+        );
     }
 }

@@ -1,15 +1,24 @@
-// searches open pull requests authored by the authenticated GitHub user.
+// searches open pull requests authored by the authenticated GitHub user and
+// fetches pull request titles via the GitHub API.
+
+use std::collections::HashMap;
+use std::thread;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::github;
 
 const SEARCH_URL: &str = "https://api.github.com/search/issues";
+const GRAPHQL_URL: &str = "https://api.github.com/graphql";
 const PER_PAGE: usize = 100;
 // github's search api only returns the first 1000 results for a query.
 const MAX_RESULTS: usize = 1000;
+const TITLES_BATCH_SIZE: usize = 40;
+
+type PrKey = (String, String, u64);
+type TitleMap = HashMap<PrKey, String>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequest {
@@ -87,6 +96,157 @@ pub fn open_pull_requests_for_author(token: &str, login: &str) -> Result<Vec<Pul
     }
 
     Ok(pull_requests)
+}
+
+/// fetches GitHub pull request titles for a batch of `(owner, repository, number)`
+/// tuples via the GitHub GraphQL API. Missing or inaccessible PRs are skipped
+/// rather than failing the whole batch.
+pub fn fetch_pull_request_titles(token: &str, prs: &[PrKey]) -> Result<TitleMap> {
+    fetch_pull_request_titles_from(GRAPHQL_URL, token, prs)
+}
+
+fn fetch_pull_request_titles_from(
+    graphql_url: &str,
+    token: &str,
+    prs: &[PrKey],
+) -> Result<TitleMap> {
+    if prs.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let chunks: Vec<&[PrKey]> = prs.chunks(TITLES_BATCH_SIZE).collect();
+    if chunks.len() == 1 {
+        let agent = github::agent();
+        return fetch_titles_chunk(&agent, graphql_url, token, chunks[0]);
+    }
+
+    // execute multiple GraphQL batches in parallel so large uncached lists
+    // complete in a single round-trip window.
+    let chunk_results: Vec<Result<TitleMap>> = thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let agent = github::agent();
+                    fetch_titles_chunk(&agent, graphql_url, token, chunk)
+                })
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("GitHub title fetch worker panicked")))
+            })
+            .collect()
+    });
+
+    let mut titles = HashMap::with_capacity(prs.len());
+    let mut first_error = None;
+    for result in chunk_results {
+        match result {
+            Ok(batch) => titles.extend(batch),
+            Err(error) => {
+                // propagate 401 immediately so the caller can refresh and retry.
+                if github::is_unauthorized(&error) {
+                    return Err(error);
+                }
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+
+    if titles.is_empty()
+        && let Some(error) = first_error
+    {
+        return Err(error);
+    }
+
+    Ok(titles)
+}
+
+fn fetch_titles_chunk(
+    agent: &ureq::Agent,
+    graphql_url: &str,
+    token: &str,
+    chunk: &[PrKey],
+) -> Result<TitleMap> {
+    let query = build_titles_graphql_query(chunk)?;
+    let response: GraphQlTitlesResponse = agent
+        .post(graphql_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", github::USER_AGENT)
+        .send_json(GraphQlRequest { query: &query })
+        .context("failed to fetch pull request titles from GitHub")?
+        .body_mut()
+        .read_json()
+        .context("GitHub returned an unexpected GraphQL pull request response")?;
+
+    let mut titles = HashMap::with_capacity(chunk.len());
+    parse_titles_graphql_response(chunk, response, &mut titles);
+    Ok(titles)
+}
+
+fn build_titles_graphql_query(prs: &[(String, String, u64)]) -> Result<String> {
+    let mut query = String::from("query {\n");
+    for (index, (owner, repo, number)) in prs.iter().enumerate() {
+        let owner_lit = serde_json::to_string(owner).context("failed to encode owner")?;
+        let repo_lit = serde_json::to_string(repo).context("failed to encode repository")?;
+        query.push_str(&format!(
+            "  p{index}: repository(owner: {owner_lit}, name: {repo_lit}) {{ pullRequest(number: {number}) {{ title }} }}\n"
+        ));
+    }
+    query.push('}');
+    Ok(query)
+}
+
+fn parse_titles_graphql_response(
+    chunk: &[(String, String, u64)],
+    response: GraphQlTitlesResponse,
+    out: &mut HashMap<(String, String, u64), String>,
+) {
+    let Some(data) = response.data else {
+        return;
+    };
+
+    for (index, key) in chunk.iter().enumerate() {
+        let alias = format!("p{index}");
+        if let Some(Some(repo)) = data.get(&alias)
+            && let Some(pr) = &repo.pull_request
+        {
+            let trimmed = pr.title.trim();
+            if !trimmed.is_empty() {
+                out.insert(key.clone(), trimmed.to_string());
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct GraphQlRequest<'a> {
+    query: &'a str,
+}
+
+#[derive(Deserialize)]
+struct GraphQlTitlesResponse {
+    #[serde(default)]
+    data: Option<HashMap<String, Option<GraphQlRepo>>>,
+}
+
+#[derive(Deserialize)]
+struct GraphQlRepo {
+    #[serde(rename = "pullRequest")]
+    pull_request: Option<GraphQlPullRequest>,
+}
+
+#[derive(Deserialize)]
+struct GraphQlPullRequest {
+    title: String,
 }
 
 impl From<SearchItem> for PullRequest {
@@ -216,5 +376,117 @@ mod tests {
     #[test]
     fn unparseable_timestamps_are_kept_as_is() {
         assert_eq!(format_updated("not a timestamp"), "not a timestamp");
+    }
+
+    #[test]
+    fn builds_and_parses_batched_graphql_pr_titles_with_partial_nulls() {
+        let chunk = vec![
+            ("introbotai".to_string(), "surveys-page".to_string(), 11),
+            ("introbotai".to_string(), "missing-repo".to_string(), 99),
+            ("introbotai".to_string(), "cluster-admin".to_string(), 416),
+        ];
+
+        let query = build_titles_graphql_query(&chunk).unwrap();
+        assert!(query.contains("p0: repository(owner: \"introbotai\", name: \"surveys-page\")"));
+        assert!(query.contains("pullRequest(number: 11) { title }"));
+        assert!(query.contains("p2: repository(owner: \"introbotai\", name: \"cluster-admin\")"));
+
+        let json = r#"{
+            "data": {
+                "p0": { "pullRequest": { "title": "Added adaptive fullscreen views" } },
+                "p1": null,
+                "p2": { "pullRequest": { "title": "Show India company ranking completion" } }
+            }
+        }"#;
+        let response: GraphQlTitlesResponse = serde_json::from_str(json).unwrap();
+        let mut out = HashMap::new();
+        parse_titles_graphql_response(&chunk, response, &mut out);
+
+        assert_eq!(
+            out.get(&chunk[0]).map(String::as_str),
+            Some("Added adaptive fullscreen views")
+        );
+        assert!(!out.contains_key(&chunk[1]));
+        assert_eq!(
+            out.get(&chunk[2]).map(String::as_str),
+            Some("Show India company ranking completion")
+        );
+    }
+
+    #[test]
+    fn fetches_multiple_graphql_batches_in_parallel_over_http() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test graphql server");
+        let addr = listener.local_addr().unwrap();
+
+        // 45 PRs -> splits into 2 parallel batches (40 + 5).
+        let prs: Vec<(String, String, u64)> = (1..=45)
+            .map(|n| ("introbotai".to_string(), "repo".to_string(), n))
+            .collect();
+
+        let server = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept batch");
+                handlers.push(thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    let mut req = Vec::new();
+                    loop {
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&req);
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let content_len = text[..end]
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())?
+                                })
+                                .unwrap_or(0);
+                            if req.len() >= end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+
+                    let text = String::from_utf8_lossy(&req);
+                    let body_part = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                    let is_second_batch = body_part.contains("number: 45");
+                    let count = if is_second_batch { 5 } else { 40 };
+                    let start = if is_second_batch { 41 } else { 1 };
+                    let entries: Vec<String> = (0..count)
+                        .map(|i| {
+                            format!(
+                                "\"p{i}\": {{\"pullRequest\": {{\"title\": \"PR #{}\"}}}}",
+                                start + i
+                            )
+                        })
+                        .collect();
+                    let json = format!("{{\"data\": {{{}}}}}", entries.join(","));
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }));
+            }
+            for h in handlers {
+                h.join().unwrap();
+            }
+        });
+
+        let url = format!("http://{addr}/graphql");
+        let titles = fetch_pull_request_titles_from(&url, "gho_test", &prs).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(titles.len(), 45);
+        assert_eq!(titles.get(&prs[0]).map(String::as_str), Some("PR #1"));
+        assert_eq!(titles.get(&prs[44]).map(String::as_str), Some("PR #45"));
     }
 }

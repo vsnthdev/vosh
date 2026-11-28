@@ -7,6 +7,7 @@ use clor::ClorExt;
 mod github;
 mod login;
 mod pulls;
+mod review;
 mod send;
 mod tui;
 
@@ -22,8 +23,10 @@ struct Cli {
 enum Command {
     /// Log in to a service.
     Login(login::LoginArgs),
-    /// Pick one of your open GitHub pull requests and send its link to WhatsApp.
+    /// Pick open GitHub pull requests and send review requests to WhatsApp.
     Send,
+    /// Review pull requests posted in the WhatsApp tech group.
+    Review,
 }
 
 fn main() -> ExitCode {
@@ -45,6 +48,7 @@ fn run() -> Result<()> {
     match cli.command {
         Command::Login(args) => login::run(args),
         Command::Send => send::run(),
+        Command::Review => review::run(),
     }
 }
 
@@ -90,6 +94,14 @@ mod tests {
         let cli = Cli::try_parse_from(["vosh", "send"]).expect("the send subcommand should parse");
 
         assert!(matches!(cli.command, Command::Send));
+    }
+
+    #[test]
+    fn parses_review_subcommand() {
+        let cli =
+            Cli::try_parse_from(["vosh", "review"]).expect("the review subcommand should parse");
+
+        assert!(matches!(cli.command, Command::Review));
     }
 
     #[test]

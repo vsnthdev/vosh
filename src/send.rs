@@ -8,16 +8,15 @@ use anyhow::{Context, Result, bail};
 
 use crate::github;
 use crate::login::github as github_auth;
-use crate::login::whatsapp::{self, GroupSession};
+use crate::login::whatsapp::{self, GroupSession, TARGET_TECH_GROUP};
 use crate::pulls::{self, PullRequest};
 use crate::tui::{self, BrowseOutcome, LoadedGroup, LoadedPullRequests, SentBatch};
 
-const TARGET_WHATSAPP_GROUP: &str = "INT:%20Introbot%20Tech%20Team";
 const GITHUB_SESSION_EXPIRED_MESSAGE: &str =
     "your GitHub session expired, run `vosh login github` again";
 
 pub fn run() -> Result<()> {
-    let target_group_label = whatsapp::decode_group_name(TARGET_WHATSAPP_GROUP);
+    let target_group_label = whatsapp::decode_group_name(TARGET_TECH_GROUP);
     let whatsapp_session: Arc<Mutex<Option<GroupSession>>> = Arc::new(Mutex::new(None));
 
     let load_prs: tui::LoadPrsFn = Arc::new(load_user_pull_requests);
@@ -30,7 +29,7 @@ pub fn run() -> Result<()> {
     let load_members: tui::LoadMembersFn = {
         let whatsapp_session = Arc::clone(&whatsapp_session);
         Arc::new(move || {
-            let session = whatsapp::open_group_session(TARGET_WHATSAPP_GROUP)?;
+            let session = whatsapp::open_group_session(TARGET_TECH_GROUP)?;
             let loaded = LoadedGroup {
                 group_name: session.group_name.clone(),
                 members: session.members.clone(),
@@ -54,7 +53,7 @@ pub fn run() -> Result<()> {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if guard.is_none() {
-                *guard = Some(whatsapp::open_group_session(TARGET_WHATSAPP_GROUP)?);
+                *guard = Some(whatsapp::open_group_session(TARGET_TECH_GROUP)?);
             }
 
             let result = guard
