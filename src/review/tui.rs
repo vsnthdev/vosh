@@ -7,7 +7,8 @@
 // action menu to:
 //   1. Mark as approved (replies "Cleared for merging ✅" in the background)
 //   2. Mark as changes requested (replies with the standardized text in the background)
-//   3. Open PR in browser
+//   3. Reply with message (type an arbitrary follow-up reply sent in the background)
+//   4. Open PR in browser
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -111,13 +112,15 @@ impl Drop for MouseCaptureGuard {
 enum PrActionOption {
     MarkApproved,
     MarkChangesRequested,
+    ReplyWithMessage,
     OpenInBrowser,
 }
 
 impl PrActionOption {
-    const ALL: [Self; 3] = [
+    const ALL: [Self; 4] = [
         Self::MarkApproved,
         Self::MarkChangesRequested,
+        Self::ReplyWithMessage,
         Self::OpenInBrowser,
     ];
 }
@@ -125,7 +128,7 @@ impl PrActionOption {
 struct ActionMenuState {
     post: ReviewPost,
     selected: usize,
-    option_rects: [Rect; 3],
+    option_rects: [Rect; 4],
 }
 
 impl ActionMenuState {
@@ -133,7 +136,7 @@ impl ActionMenuState {
         Self {
             post,
             selected: 0,
-            option_rects: [Rect::default(); 3],
+            option_rects: [Rect::default(); 4],
         }
     }
 
@@ -145,6 +148,22 @@ impl ActionMenuState {
 
     fn chosen(&self) -> PrActionOption {
         PrActionOption::ALL[self.selected]
+    }
+}
+
+struct ReplyComposerState {
+    post: ReviewPost,
+    input: Input,
+    error: Option<&'static str>,
+}
+
+impl ReplyComposerState {
+    fn new(post: ReviewPost) -> Self {
+        Self {
+            post,
+            input: Input::default(),
+            error: None,
+        }
     }
 }
 
@@ -189,6 +208,7 @@ struct App {
     active_tab: ReviewStatus,
     tab_rects: [(ReviewStatus, Rect); 3],
     action_menu: Option<ActionMenuState>,
+    reply_composer: Option<ReplyComposerState>,
     input: Input,
     matcher: Matcher,
     /// indices into `posts` belonging to `active_tab` and matching `input`.
@@ -240,6 +260,7 @@ impl App {
                 (ReviewStatus::ChangesRequested, Rect::default()),
             ],
             action_menu: None,
+            reply_composer: None,
             input: Input::default(),
             matcher: Matcher::new(Config::DEFAULT),
             matched: Vec::new(),
@@ -286,6 +307,7 @@ impl App {
                 (ReviewStatus::ChangesRequested, Rect::default()),
             ],
             action_menu: None,
+            reply_composer: None,
             input: Input::default(),
             matcher: Matcher::new(Config::DEFAULT),
             matched: Vec::new(),
@@ -549,7 +571,9 @@ impl App {
                 Action::Continue
             }
             Phase::Browsing => {
-                if self.action_menu.is_some() {
+                if self.reply_composer.is_some() {
+                    self.handle_reply_composer_event(event)
+                } else if self.action_menu.is_some() {
                     self.handle_action_menu_event(event)
                 } else {
                     self.handle_browsing_event(event)
@@ -629,6 +653,10 @@ impl App {
                         Action::Continue
                     }
                     KeyCode::Char('3') => {
+                        self.execute_action_menu_option(PrActionOption::ReplyWithMessage);
+                        Action::Continue
+                    }
+                    KeyCode::Char('4') => {
                         self.execute_action_menu_option(PrActionOption::OpenInBrowser);
                         Action::Continue
                     }
@@ -646,6 +674,65 @@ impl App {
         }
     }
 
+    fn handle_reply_composer_event(&mut self, event: &Event) -> Action {
+        let Event::Key(key) = event else {
+            return Action::Continue;
+        };
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            return Action::Continue;
+        }
+
+        match key.code {
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Action::ExitImmediate(ReviewOutcome::Done(self.opened.clone()))
+            }
+            KeyCode::Esc => {
+                if let Some(composer) = self.reply_composer.take() {
+                    self.action_menu = Some(ActionMenuState::new(composer.post));
+                }
+                Action::Continue
+            }
+            KeyCode::Enter => {
+                let text = self
+                    .reply_composer
+                    .as_ref()
+                    .map(|composer| composer.input.value().trim().to_string())
+                    .unwrap_or_default();
+                if text.is_empty() {
+                    if let Some(composer) = &mut self.reply_composer {
+                        composer.error = Some("reply message cannot be empty");
+                    }
+                    return Action::Continue;
+                }
+
+                if let Some(composer) = self.reply_composer.take() {
+                    let reference = composer.post.reference();
+                    let target_status = match text.as_str() {
+                        APPROVED_REPLY => Some(ReviewStatus::Approved),
+                        CHANGES_REQUESTED_REPLY => Some(ReviewStatus::ChangesRequested),
+                        _ => None,
+                    };
+                    self.start_reply(
+                        composer.post,
+                        target_status,
+                        text,
+                        format!("sending reply to {reference}…"),
+                        format!("replied to {reference}"),
+                    );
+                }
+                Action::Continue
+            }
+            _ => {
+                if let Some(composer) = &mut self.reply_composer
+                    && composer.input.handle_event(event).is_some()
+                {
+                    composer.error = None;
+                }
+                Action::Continue
+            }
+        }
+    }
+
     fn execute_action_menu_option(&mut self, option: PrActionOption) {
         let Some(menu) = self.action_menu.take() else {
             return;
@@ -657,7 +744,7 @@ impl App {
                 let reference = post.reference();
                 self.start_reply(
                     post,
-                    ReviewStatus::Approved,
+                    Some(ReviewStatus::Approved),
                     APPROVED_REPLY.to_string(),
                     format!("approving {reference}…"),
                     format!("approved {reference}"),
@@ -667,11 +754,14 @@ impl App {
                 let reference = post.reference();
                 self.start_reply(
                     post,
-                    ReviewStatus::ChangesRequested,
+                    Some(ReviewStatus::ChangesRequested),
                     CHANGES_REQUESTED_REPLY.to_string(),
                     format!("requesting changes on {reference}…"),
                     format!("requested changes on {reference}"),
                 );
+            }
+            PrActionOption::ReplyWithMessage => {
+                self.reply_composer = Some(ReplyComposerState::new(post));
             }
             PrActionOption::OpenInBrowser => {
                 let reference = post.reference();
@@ -691,7 +781,7 @@ impl App {
     fn start_reply(
         &mut self,
         post: ReviewPost,
-        target_status: ReviewStatus,
+        target_status: Option<ReviewStatus>,
         reply_text: String,
         sending_notice: String,
         success_notice: String,
@@ -704,10 +794,11 @@ impl App {
             let _ = sender.send(reply_fn(&post, &reply_text));
         });
 
-        // apply the new status optimistically right away and keep browsing
-        // without blocking on a fullscreen loader.
-        self.pending_replies
-            .insert(message_id.clone(), target_status);
+        // apply the new status optimistically right away (for approve / changes
+        // requested) and keep browsing without blocking on a fullscreen loader.
+        if let Some(status) = target_status {
+            self.pending_replies.insert(message_id.clone(), status);
+        }
         self.in_flight_replies.push(InFlightReply {
             message_id,
             reference,
@@ -996,7 +1087,9 @@ impl App {
                 self.draw_table(frame, table_area);
                 self.draw_help(frame, help_area);
 
-                if self.action_menu.is_some() {
+                if self.reply_composer.is_some() {
+                    self.draw_reply_composer(frame);
+                } else if self.action_menu.is_some() {
                     self.draw_action_menu(frame);
                 }
             }
@@ -1072,8 +1165,8 @@ impl App {
         };
 
         let area = frame.area();
-        let modal_width = 66u16.min(area.width.saturating_sub(2)).max(24);
-        let modal_height = 10u16.min(area.height.saturating_sub(2)).max(7);
+        let modal_width = 70u16.min(area.width.saturating_sub(2)).max(24);
+        let modal_height = 11u16.min(area.height.saturating_sub(2)).max(8);
 
         let [vertical] = Layout::vertical([Constraint::Length(modal_height)])
             .flex(Flex::Center)
@@ -1097,11 +1190,21 @@ impl App {
         let inner = block.inner(modal_area);
         frame.render_widget(block, modal_area);
 
-        if inner.height < 5 || inner.width < 12 {
+        if inner.height < 6 || inner.width < 12 {
             return;
         }
 
-        let [meta_area, spacer_area, opt0, opt1, opt2, _, footer_area] = Layout::vertical([
+        let [
+            meta_area,
+            spacer_area,
+            opt0,
+            opt1,
+            opt2,
+            opt3,
+            _,
+            footer_area,
+        ] = Layout::vertical([
+            Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -1148,6 +1251,14 @@ impl App {
             (
                 opt2,
                 "3",
+                "✎",
+                "Reply with message",
+                "type a custom WhatsApp reply",
+                WARNING,
+            ),
+            (
+                opt3,
+                "4",
                 "↗",
                 "Open PR in browser",
                 "opens GitHub pull request link",
@@ -1184,12 +1295,118 @@ impl App {
             Span::raw(" "),
             Span::styled("↑/↓", key),
             Span::styled(" or ", hint),
-            Span::styled("1-3", key),
+            Span::styled("1-4", key),
             Span::styled(" select · ", hint),
             Span::styled("enter", key),
             Span::styled(" confirm · ", hint),
             Span::styled("esc", Style::new().fg(WARNING).add_modifier(Modifier::BOLD)),
             Span::styled(" back", hint),
+        ]);
+        frame.render_widget(Paragraph::new(footer), footer_area);
+    }
+
+    fn draw_reply_composer(&mut self, frame: &mut Frame) {
+        let Some(composer) = &self.reply_composer else {
+            return;
+        };
+
+        let area = frame.area();
+        let modal_width = 72u16.min(area.width.saturating_sub(2)).max(26);
+        let modal_height = 9u16.min(area.height.saturating_sub(2)).max(7);
+
+        let [vertical] = Layout::vertical([Constraint::Length(modal_height)])
+            .flex(Flex::Center)
+            .areas(area);
+        let [modal_area] = Layout::horizontal([Constraint::Length(modal_width)])
+            .flex(Flex::Center)
+            .areas(vertical);
+
+        frame.render_widget(Clear, modal_area);
+
+        let title = Line::from(vec![
+            Span::styled(
+                format!(" {} ", composer.post.reference()),
+                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("· Reply on WhatsApp ", Style::new().fg(MUTED)),
+        ]);
+        let block = Block::bordered()
+            .border_style(Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))
+            .title(title);
+        let inner = block.inner(modal_area);
+        frame.render_widget(block, modal_area);
+
+        if inner.height < 5 || inner.width < 12 {
+            return;
+        }
+
+        let [meta_area, input_area, status_area, footer_area] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(3),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+
+        let meta = Line::from(vec![
+            Span::raw(" "),
+            Span::styled("replying to ", Style::new().fg(MUTED)),
+            Span::styled(
+                composer.post.sender.clone(),
+                Style::new().fg(SCOPE).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · ", Style::new().fg(MUTED)),
+            Span::styled(
+                composer.post.display_title().to_string(),
+                Style::new().fg(MUTED),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(meta), meta_area);
+
+        let input_border = if composer.error.is_some() {
+            ERROR
+        } else {
+            WARNING
+        };
+        let input_block = Block::bordered().border_style(Style::new().fg(input_border));
+        let input_inner = input_block.inner(input_area);
+        frame.render_widget(input_block, input_area);
+
+        if input_inner.width > 0 {
+            let width = input_inner.width.saturating_sub(1) as usize;
+            let scroll = composer.input.visual_scroll(width);
+            let line = if composer.input.value().is_empty() {
+                Line::from("Type your reply message…").fg(MUTED)
+            } else {
+                Line::from(composer.input.value())
+            };
+            frame.render_widget(Paragraph::new(line).scroll((0, scroll as u16)), input_inner);
+
+            let cursor = composer.input.visual_cursor().max(scroll) - scroll;
+            frame.set_cursor_position((input_inner.x + cursor as u16, input_inner.y));
+        }
+
+        if let Some(error) = composer.error {
+            let line = Line::from(vec![
+                Span::raw(" "),
+                Span::styled(error, Style::new().fg(ERROR).add_modifier(Modifier::BOLD)),
+            ]);
+            frame.render_widget(Paragraph::new(line), status_area);
+        }
+
+        let key = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+        let hint = Style::new().fg(MUTED);
+        let footer = Line::from(vec![
+            Span::raw(" "),
+            Span::styled("enter", key),
+            Span::styled(" send reply · ", hint),
+            Span::styled("esc", Style::new().fg(WARNING).add_modifier(Modifier::BOLD)),
+            Span::styled(" back · ", hint),
+            Span::styled(
+                "ctrl+c",
+                Style::new().fg(WARNING).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" quit", hint),
         ]);
         frame.render_widget(Paragraph::new(footer), footer_area);
     }
@@ -1231,8 +1448,8 @@ impl App {
         };
         frame.render_widget(Paragraph::new(line).scroll((0, scroll as u16)), inner);
 
-        // hide the search cursor while the centered action popup is open.
-        if self.action_menu.is_none() {
+        // hide the search cursor while any modal overlay is open.
+        if self.action_menu.is_none() && self.reply_composer.is_none() {
             let cursor = self.input.visual_cursor().max(scroll) - scroll;
             frame.set_cursor_position((inner.x + cursor as u16, inner.y));
         }
@@ -1772,16 +1989,17 @@ mod tests {
             open_fn,
         );
 
-        // Enter opens the 3-option action popup on m1 (#416).
+        // Enter opens the 4-option action popup on m1 (#416).
         press(&mut app, KeyCode::Enter);
         assert!(app.action_menu.is_some());
         let modal = render(&mut app, 120, 20);
         assert!(modal.contains("Mark as approved"));
         assert!(modal.contains("Mark as changes requested"));
+        assert!(modal.contains("Reply with message"));
         assert!(modal.contains("Open PR in browser"));
 
-        // Option 3: Open PR in browser.
-        press(&mut app, KeyCode::Char('3'));
+        // Option 4: Open PR in browser.
+        press(&mut app, KeyCode::Char('4'));
         assert!(app.action_menu.is_none());
         assert_eq!(
             opened.lock().unwrap().as_slice(),
@@ -1888,5 +2106,83 @@ mod tests {
             press(&mut app, KeyCode::Esc),
             Action::ExitGraceful(ReviewOutcome::Done(_))
         ));
+    }
+
+    #[test]
+    fn custom_reply_composer_validates_sends_in_background_and_supports_esc_back() {
+        let (_tx, rx) = mpsc::channel();
+        let replies = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let reply_fn: ReplyFn = {
+            let replies = Arc::clone(&replies);
+            Arc::new(move |post, text| {
+                replies
+                    .lock()
+                    .unwrap()
+                    .push((post.message_id.clone(), text.to_string()));
+                Ok(())
+            })
+        };
+
+        let mut app = App::new_browsing(
+            "INT: Introbot Tech Team",
+            sample_posts(),
+            Arc::new(|| Ok(0)),
+            rx,
+            reply_fn,
+            Arc::new(|_| Ok(())),
+        );
+
+        // Open action menu -> pick option 3 ("Reply with message").
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('3'));
+        assert!(app.action_menu.is_none());
+        assert!(app.reply_composer.is_some());
+
+        let composer_screen = render(&mut app, 120, 20);
+        assert!(composer_screen.contains("Reply on WhatsApp"));
+        assert!(composer_screen.contains("Type your reply message"));
+
+        // Esc goes back to the action menu without sending anything.
+        press(&mut app, KeyCode::Esc);
+        assert!(app.reply_composer.is_none());
+        assert!(app.action_menu.is_some());
+        assert!(replies.lock().unwrap().is_empty());
+
+        // Re-open custom reply composer via option 3.
+        press(&mut app, KeyCode::Char('3'));
+        assert!(app.reply_composer.is_some());
+
+        // Pressing Enter with empty input displays validation error and does not send.
+        press(&mut app, KeyCode::Enter);
+        let error_screen = render(&mut app, 120, 20);
+        assert!(error_screen.contains("reply message cannot be empty"));
+        assert!(app.reply_composer.is_some());
+        assert!(app.in_flight_replies.is_empty());
+
+        // Type a custom follow-up question and press Enter.
+        for ch in "Can you add a screenshot of the mobile view?".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+
+        // Composer closes immediately, PR stays in ToBeReviewed, and reply runs in background.
+        assert!(app.reply_composer.is_none());
+        assert!(matches!(app.phase, Phase::Browsing));
+        assert_eq!(app.count_for_tab(ReviewStatus::ToBeReviewed), 1);
+
+        wait_for_replies(&mut app);
+        assert_eq!(
+            replies.lock().unwrap().as_slice(),
+            [(
+                "m1".to_string(),
+                "Can you add a screenshot of the mobile view?".to_string()
+            )]
+        );
+        assert_eq!(
+            app.notice,
+            Some(Notice::Info(
+                "replied to introbotai/cluster-admin#416".to_string()
+            ))
+        );
     }
 }
