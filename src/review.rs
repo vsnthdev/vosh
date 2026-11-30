@@ -18,12 +18,12 @@ use crate::login::whatsapp::{
     self, ReplyRequest, ReviewSession, ReviewSnapshot, SenderDirectory, StoredGroupMessage,
     TARGET_TECH_GROUP,
 };
-use crate::pulls;
+use crate::pulls::{self, PullRequestState, PullRequestSummary};
 
 mod tui;
 
 const REVIEW_HEADER: &str = "*REQUEST FOR PR REVIEW*";
-const TITLES_CACHE_FILE: &str = "pr_titles.json";
+const PR_CACHE_FILE: &str = "pr_titles.json";
 pub const APPROVED_REPLY: &str = "Cleared for merging ✅";
 pub const CHANGES_REQUESTED_REPLY: &str =
     "Requested additional changes, please check the PR for exact changes requested.";
@@ -31,22 +31,28 @@ pub const CHANGES_REQUESTED_REPLY: &str =
 type PrKey = (String, String, u64);
 
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct DiskTitleCache {
+struct DiskPrCache {
     #[serde(default)]
     titles: HashMap<String, String>,
+    #[serde(default)]
+    states: HashMap<String, PullRequestState>,
+    /// PR keys already checked against GitHub during this CLI session.
+    #[serde(skip)]
+    session_checked: HashSet<String>,
     #[serde(skip)]
     path: Option<PathBuf>,
     #[serde(skip)]
     dirty: bool,
 }
 
-impl DiskTitleCache {
+impl DiskPrCache {
     fn load(path: PathBuf) -> Self {
         let mut cache: Self = fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
         cache.path = Some(path);
+        cache.session_checked.clear();
         cache.dirty = false;
         cache
     }
@@ -55,18 +61,43 @@ impl DiskTitleCache {
         format!("{}/{}#{}", key.0, key.1, key.2)
     }
 
-    fn get(&self, key: &PrKey) -> Option<&str> {
+    fn title(&self, key: &PrKey) -> Option<&str> {
         self.titles.get(&Self::cache_key(key)).map(String::as_str)
     }
 
-    fn contains(&self, key: &PrKey) -> bool {
-        self.titles.contains_key(&Self::cache_key(key))
+    fn is_closed_or_merged(&self, key: &PrKey) -> bool {
+        matches!(
+            self.states.get(&Self::cache_key(key)),
+            Some(PullRequestState::Merged | PullRequestState::Closed)
+        )
     }
 
-    fn insert(&mut self, key: &PrKey, title: String) {
+    /// Merged PRs are immutable on GitHub and skipped forever once persisted;
+    /// non-merged PRs are verified live once per `vosh review` session so newly
+    /// merged or closed PRs disappear immediately while avoiding redundant API calls.
+    fn needs_fetch(&self, key: &PrKey) -> bool {
         let k = Self::cache_key(key);
-        if self.titles.get(&k).map(String::as_str) != Some(title.as_str()) {
-            self.titles.insert(k, title);
+        if self.states.get(&k) == Some(&PullRequestState::Merged) {
+            return false;
+        }
+        !self.session_checked.contains(&k)
+    }
+
+    fn clear_session_checked(&mut self) {
+        self.session_checked.clear();
+    }
+
+    fn record(&mut self, key: &PrKey, summary: PullRequestSummary) {
+        let k = Self::cache_key(key);
+        self.session_checked.insert(k.clone());
+        if let Some(title) = summary.title
+            && self.titles.get(&k).map(String::as_str) != Some(title.as_str())
+        {
+            self.titles.insert(k.clone(), title);
+            self.dirty = true;
+        }
+        if self.states.get(&k) != Some(&summary.state) {
+            self.states.insert(k, summary.state);
             self.dirty = true;
         }
     }
@@ -94,11 +125,11 @@ impl DiskTitleCache {
     }
 }
 
-fn pr_titles_cache_path(db_path: &Path) -> PathBuf {
-    db_path.with_file_name(TITLES_CACHE_FILE)
+fn pr_cache_path(db_path: &Path) -> PathBuf {
+    db_path.with_file_name(PR_CACHE_FILE)
 }
 
-type TitleCache = Arc<Mutex<DiskTitleCache>>;
+type PrCache = Arc<Mutex<DiskPrCache>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewStatus {
@@ -200,30 +231,35 @@ pub struct ReviewData {
     pub posts: Vec<ReviewPost>,
 }
 
+pub struct RefreshOutcome {
+    pub data: ReviewData,
+    pub added_messages: usize,
+}
+
 pub fn run() -> Result<()> {
     let target_group_label = whatsapp::decode_group_name(TARGET_TECH_GROUP);
     let session_holder: Arc<Mutex<Option<ReviewSession>>> = Arc::new(Mutex::new(None));
-    let title_cache: TitleCache = Arc::new(Mutex::new(
+    let pr_cache: PrCache = Arc::new(Mutex::new(
         whatsapp::db_path()
-            .map(|db| DiskTitleCache::load(pr_titles_cache_path(&db)))
+            .map(|db| DiskPrCache::load(pr_cache_path(&db)))
             .unwrap_or_default(),
     ));
     let (live_tx, live_rx) = mpsc::channel::<ReviewData>();
 
     let load: tui::LoadReviewFn = {
         let session_holder = Arc::clone(&session_holder);
-        let title_cache = Arc::clone(&title_cache);
+        let pr_cache = Arc::clone(&pr_cache);
         Arc::new(move || {
             let mut session = whatsapp::open_review_session(TARGET_TECH_GROUP)?;
-            let initial = build_review_data(&session.initial, &title_cache);
+            let initial = build_review_data(&session.initial, &pr_cache);
 
             // forward live/history snapshots from the WhatsApp worker to the TUI,
-            // hydrating any newly discovered PR titles through the cache.
+            // hydrating titles and filtering out merged/closed PRs via the cache.
             let (dummy_tx, updates_rx) = mpsc::channel();
             drop(dummy_tx);
             let worker_rx = std::mem::replace(&mut session.updates_rx, updates_rx);
             let forward_tx = live_tx.clone();
-            let forward_cache = Arc::clone(&title_cache);
+            let forward_cache = Arc::clone(&pr_cache);
             thread::spawn(move || {
                 while let Ok(snapshot) = worker_rx.recv() {
                     let data = build_review_data(&snapshot, &forward_cache);
@@ -240,16 +276,31 @@ pub fn run() -> Result<()> {
         })
     };
 
-    let fetch_older: tui::FetchOlderFn = {
+    let refresh: tui::RefreshReviewFn = {
         let session_holder = Arc::clone(&session_holder);
+        let pr_cache = Arc::clone(&pr_cache);
         Arc::new(move || {
-            let guard = session_holder
+            let (snapshot, added_messages) = {
+                let guard = session_holder
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let session = guard
+                    .as_ref()
+                    .context("WhatsApp session is not connected")?;
+                session.refresh()?
+            };
+
+            // re-check live GitHub PR state and title for all non-merged PRs.
+            pr_cache
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let session = guard
-                .as_ref()
-                .context("WhatsApp session is not connected")?;
-            session.fetch_older_history()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear_session_checked();
+            let data = build_review_data(&snapshot, &pr_cache);
+
+            Ok(RefreshOutcome {
+                data,
+                added_messages,
+            })
         })
     };
 
@@ -275,7 +326,7 @@ pub fn run() -> Result<()> {
     let open: tui::OpenFn =
         Arc::new(|url| open::that(url).context("failed to open the pull request in your browser"));
 
-    let outcome = tui::run_review_tui(&target_group_label, load, fetch_older, live_rx, reply, open);
+    let outcome = tui::run_review_tui(&target_group_label, load, refresh, live_rx, reply, open);
 
     // drop the live WhatsApp session so SQLite, contacts, and group messages flush cleanly.
     drop(
@@ -298,70 +349,71 @@ pub fn run() -> Result<()> {
     }
 }
 
-fn build_review_data(snapshot: &ReviewSnapshot, title_cache: &TitleCache) -> ReviewData {
+fn build_review_data(snapshot: &ReviewSnapshot, pr_cache: &PrCache) -> ReviewData {
     let mut posts = collect_review_posts(&snapshot.messages, &snapshot.senders);
-    hydrate_pr_titles(&mut posts, title_cache);
+    hydrate_and_filter_open_prs(&mut posts, pr_cache);
     ReviewData {
         group_name: snapshot.group_name.clone(),
         posts,
     }
 }
 
-fn hydrate_pr_titles(posts: &mut [ReviewPost], title_cache: &TitleCache) {
-    hydrate_pr_titles_using(posts, title_cache, fetch_titles_with_github_token);
+fn hydrate_and_filter_open_prs(posts: &mut Vec<ReviewPost>, pr_cache: &PrCache) {
+    hydrate_and_filter_open_prs_using(posts, pr_cache, fetch_summaries_with_github_token);
 }
 
-fn hydrate_pr_titles_using<F>(posts: &mut [ReviewPost], title_cache: &TitleCache, fetch: F)
+fn hydrate_and_filter_open_prs_using<F>(posts: &mut Vec<ReviewPost>, pr_cache: &PrCache, fetch: F)
 where
-    F: FnOnce(&[PrKey]) -> Result<HashMap<PrKey, String>>,
+    F: FnOnce(&[PrKey]) -> Result<HashMap<PrKey, PullRequestSummary>>,
 {
-    let missing: Vec<PrKey> = {
-        let cache = title_cache
+    let to_fetch: Vec<PrKey> = {
+        let cache = pr_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut seen = HashSet::new();
         posts
             .iter()
             .map(ReviewPost::key)
-            .filter(|key| !cache.contains(key) && seen.insert(key.clone()))
+            .filter(|key| cache.needs_fetch(key) && seen.insert(key.clone()))
             .collect()
     };
 
-    if !missing.is_empty()
-        && let Ok(fetched) = fetch(&missing)
+    if !to_fetch.is_empty()
+        && let Ok(fetched) = fetch(&to_fetch)
         && !fetched.is_empty()
     {
-        let mut cache = title_cache
+        let mut cache = pr_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (key, title) in fetched {
-            cache.insert(&key, title);
+        for (key, summary) in fetched {
+            cache.record(&key, summary);
         }
         cache.save_if_dirty();
     }
 
-    let cache = title_cache
+    let cache = pr_cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    posts.retain(|post| !cache.is_closed_or_merged(&post.key()));
     for post in posts.iter_mut() {
-        if let Some(title) = cache.get(&post.key()) {
+        if let Some(title) = cache.title(&post.key()) {
             post.title = Some(title.to_string());
         }
     }
 }
 
-fn fetch_titles_with_github_token(prs: &[PrKey]) -> Result<HashMap<PrKey, String>> {
+fn fetch_summaries_with_github_token(prs: &[PrKey]) -> Result<HashMap<PrKey, PullRequestSummary>> {
     let Some(token) = github_auth::access_token()? else {
         return Ok(HashMap::new());
     };
 
-    match pulls::fetch_pull_request_titles(&token, prs) {
-        Ok(titles) => Ok(titles),
+    match pulls::fetch_pull_request_summaries(&token, prs) {
+        Ok(summaries) => Ok(summaries),
         Err(error) if github::is_unauthorized(&error) => {
             let Some(fresh_token) = github_auth::refresh_access_token(&token)? else {
                 return Ok(HashMap::new());
             };
-            pulls::fetch_pull_request_titles(&fresh_token, prs)
+            pulls::fetch_pull_request_summaries(&fresh_token, prs)
         }
         Err(error) => Err(error),
     }
@@ -645,10 +697,10 @@ mod tests {
     }
 
     #[test]
-    fn disk_title_cache_persists_and_only_fetches_uncached_prs() {
-        let dir = std::env::temp_dir().join(format!("vosh-titles-cache-{}", rand::random::<u64>()));
+    fn excludes_merged_and_closed_prs_and_caches_merged_state_on_disk() {
+        let dir = std::env::temp_dir().join(format!("vosh-pr-cache-{}", rand::random::<u64>()));
         fs::create_dir_all(&dir).unwrap();
-        let cache_path = dir.join(TITLES_CACHE_FILE);
+        let cache_path = dir.join(PR_CACHE_FILE);
 
         let messages = vec![
             msg(
@@ -665,49 +717,132 @@ mod tests {
                 "*REQUEST FOR PR REVIEW*\n\n*cluster-admin*\n\nhttps://github.com/introbotai/cluster-admin/pull/416",
                 None,
             ),
+            msg(
+                "m3",
+                "Vegito",
+                300,
+                "*REQUEST FOR PR REVIEW*\n\n*zyntra*\n\nhttps://github.com/introbotai/zyntra/pull/14",
+                None,
+            ),
+            // Even an approved PR in WhatsApp must be excluded once merged on GitHub.
+            msg("r1", "Vasanth", 250, APPROVED_REPLY, Some("m2")),
         ];
 
-        // first run: cache is empty, fetches both PRs and writes them to disk.
-        let cache1 = Arc::new(Mutex::new(DiskTitleCache::load(cache_path.clone())));
-        let mut posts1 = collect_review_posts(&messages[..1], &SenderDirectory::default());
-        hydrate_pr_titles_using(&mut posts1, &cache1, |missing| {
-            assert_eq!(
-                missing,
-                &[("introbotai".to_string(), "surveys-page".to_string(), 11)]
-            );
-            Ok(HashMap::from([(
-                missing[0].clone(),
-                "Added adaptive fullscreen views".to_string(),
-            )]))
+        // First CLI run: #11 is OPEN, #416 is MERGED, #14 is CLOSED.
+        let cache1 = Arc::new(Mutex::new(DiskPrCache::load(cache_path.clone())));
+        let mut posts1 = collect_review_posts(&messages, &SenderDirectory::default());
+        hydrate_and_filter_open_prs_using(&mut posts1, &cache1, |missing| {
+            assert_eq!(missing.len(), 3);
+            Ok(HashMap::from([
+                (
+                    ("introbotai".to_string(), "surveys-page".to_string(), 11),
+                    PullRequestSummary {
+                        title: Some("Added adaptive fullscreen views".to_string()),
+                        state: PullRequestState::Open,
+                    },
+                ),
+                (
+                    ("introbotai".to_string(), "cluster-admin".to_string(), 416),
+                    PullRequestSummary {
+                        title: Some("Show India company ranking completion".to_string()),
+                        state: PullRequestState::Merged,
+                    },
+                ),
+                (
+                    ("introbotai".to_string(), "zyntra".to_string(), 14),
+                    PullRequestSummary {
+                        title: Some("Forward webhook data".to_string()),
+                        state: PullRequestState::Closed,
+                    },
+                ),
+            ]))
         });
+
+        // Only the OPEN PR (#11) remains; merged (#416) and closed (#14) are excluded.
+        assert_eq!(posts1.len(), 1);
+        assert_eq!(posts1[0].number, 11);
         assert_eq!(
             posts1[0].title.as_deref(),
             Some("Added adaptive fullscreen views")
         );
 
-        // second run from a freshly loaded disk cache: only fetches the new PR (#416).
-        let cache2 = Arc::new(Mutex::new(DiskTitleCache::load(cache_path.clone())));
+        // Within the same session, re-hydrating does not re-fetch already-checked PRs.
+        let mut posts1_again = collect_review_posts(&messages, &SenderDirectory::default());
+        hydrate_and_filter_open_prs_using(&mut posts1_again, &cache1, |_| {
+            panic!("should not re-fetch PRs already checked in this session")
+        });
+        assert_eq!(posts1_again.len(), 1);
+        assert_eq!(posts1_again[0].number, 11);
+
+        // Clearing `session_checked` (Shift+R refresh) re-fetches non-merged PRs
+        // to pick up edited titles or newly merged/closed statuses while still
+        // skipping already-persisted MERGED PRs.
+        cache1.lock().unwrap().clear_session_checked();
+        let mut posts1_refreshed = collect_review_posts(&messages, &SenderDirectory::default());
+        let mut refresh_keys = Vec::new();
+        hydrate_and_filter_open_prs_using(&mut posts1_refreshed, &cache1, |missing| {
+            refresh_keys = missing.to_vec();
+            Ok(HashMap::from([
+                (
+                    ("introbotai".to_string(), "surveys-page".to_string(), 11),
+                    PullRequestSummary {
+                        title: Some("Updated PR title".to_string()),
+                        state: PullRequestState::Open,
+                    },
+                ),
+                (
+                    ("introbotai".to_string(), "zyntra".to_string(), 14),
+                    PullRequestSummary {
+                        title: Some("Forward webhook data".to_string()),
+                        state: PullRequestState::Closed,
+                    },
+                ),
+            ]))
+        });
+        assert!(!refresh_keys.contains(&(
+            "introbotai".to_string(),
+            "cluster-admin".to_string(),
+            416
+        )));
+        assert_eq!(posts1_refreshed.len(), 1);
+        assert_eq!(
+            posts1_refreshed[0].title.as_deref(),
+            Some("Updated PR title")
+        );
+
+        // Second CLI run from disk: MERGED #416 is skipped permanently, while OPEN #11
+        // and CLOSED #14 are re-checked (e.g. #11 has since been merged!).
+        let cache2 = Arc::new(Mutex::new(DiskPrCache::load(cache_path.clone())));
         let mut posts2 = collect_review_posts(&messages, &SenderDirectory::default());
         let mut fetched_keys = Vec::new();
-        hydrate_pr_titles_using(&mut posts2, &cache2, |missing| {
+        hydrate_and_filter_open_prs_using(&mut posts2, &cache2, |missing| {
             fetched_keys = missing.to_vec();
-            Ok(HashMap::from([(
-                missing[0].clone(),
-                "Show India company ranking completion".to_string(),
-            )]))
+            Ok(HashMap::from([
+                (
+                    ("introbotai".to_string(), "surveys-page".to_string(), 11),
+                    PullRequestSummary {
+                        title: Some("Added adaptive fullscreen views".to_string()),
+                        state: PullRequestState::Merged,
+                    },
+                ),
+                (
+                    ("introbotai".to_string(), "zyntra".to_string(), 14),
+                    PullRequestSummary {
+                        title: Some("Forward webhook data".to_string()),
+                        state: PullRequestState::Closed,
+                    },
+                ),
+            ]))
         });
 
-        assert_eq!(
-            fetched_keys,
-            vec![("introbotai".to_string(), "cluster-admin".to_string(), 416)]
+        assert!(
+            !fetched_keys.contains(&("introbotai".to_string(), "cluster-admin".to_string(), 416)),
+            "persisted MERGED PRs should never be re-fetched"
         );
-        assert_eq!(
-            posts2[0].title.as_deref(),
-            Some("Show India company ranking completion")
-        );
-        assert_eq!(
-            posts2[1].title.as_deref(),
-            Some("Added adaptive fullscreen views")
+        assert!(fetched_keys.contains(&("introbotai".to_string(), "surveys-page".to_string(), 11)));
+        assert!(
+            posts2.is_empty(),
+            "all PRs are now merged or closed and should be hidden"
         );
 
         let _ = fs::remove_dir_all(&dir);

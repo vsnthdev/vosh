@@ -1,5 +1,5 @@
 // searches open pull requests authored by the authenticated GitHub user and
-// fetches pull request titles via the GitHub API.
+// fetches pull request titles and states via the GitHub API.
 
 use std::collections::HashMap;
 use std::thread;
@@ -15,10 +15,24 @@ const GRAPHQL_URL: &str = "https://api.github.com/graphql";
 const PER_PAGE: usize = 100;
 // github's search api only returns the first 1000 results for a query.
 const MAX_RESULTS: usize = 1000;
-const TITLES_BATCH_SIZE: usize = 40;
+const METADATA_BATCH_SIZE: usize = 40;
 
 type PrKey = (String, String, u64);
-type TitleMap = HashMap<PrKey, String>;
+type SummaryMap = HashMap<PrKey, PullRequestSummary>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PullRequestState {
+    Open,
+    Closed,
+    Merged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestSummary {
+    pub title: Option<String>,
+    pub state: PullRequestState,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequest {
@@ -98,37 +112,38 @@ pub fn open_pull_requests_for_author(token: &str, login: &str) -> Result<Vec<Pul
     Ok(pull_requests)
 }
 
-/// fetches GitHub pull request titles for a batch of `(owner, repository, number)`
-/// tuples via the GitHub GraphQL API. Missing or inaccessible PRs are skipped
-/// rather than failing the whole batch.
-pub fn fetch_pull_request_titles(token: &str, prs: &[PrKey]) -> Result<TitleMap> {
-    fetch_pull_request_titles_from(GRAPHQL_URL, token, prs)
+/// fetches GitHub pull request titles and states (`OPEN`, `CLOSED`, `MERGED`)
+/// for a batch of `(owner, repository, number)` tuples via the GitHub GraphQL
+/// API in parallel batches. Missing or inaccessible PRs are skipped rather than
+/// failing the whole batch.
+pub fn fetch_pull_request_summaries(token: &str, prs: &[PrKey]) -> Result<SummaryMap> {
+    fetch_pull_request_summaries_from(GRAPHQL_URL, token, prs)
 }
 
-fn fetch_pull_request_titles_from(
+fn fetch_pull_request_summaries_from(
     graphql_url: &str,
     token: &str,
     prs: &[PrKey],
-) -> Result<TitleMap> {
+) -> Result<SummaryMap> {
     if prs.is_empty() {
         return Ok(HashMap::new());
     }
 
-    let chunks: Vec<&[PrKey]> = prs.chunks(TITLES_BATCH_SIZE).collect();
+    let chunks: Vec<&[PrKey]> = prs.chunks(METADATA_BATCH_SIZE).collect();
     if chunks.len() == 1 {
         let agent = github::agent();
-        return fetch_titles_chunk(&agent, graphql_url, token, chunks[0]);
+        return fetch_summaries_chunk(&agent, graphql_url, token, chunks[0]);
     }
 
     // execute multiple GraphQL batches in parallel so large uncached lists
     // complete in a single round-trip window.
-    let chunk_results: Vec<Result<TitleMap>> = thread::scope(|scope| {
+    let chunk_results: Vec<Result<SummaryMap>> = thread::scope(|scope| {
         let handles: Vec<_> = chunks
             .into_iter()
             .map(|chunk| {
                 scope.spawn(move || {
                     let agent = github::agent();
-                    fetch_titles_chunk(&agent, graphql_url, token, chunk)
+                    fetch_summaries_chunk(&agent, graphql_url, token, chunk)
                 })
             })
             .collect();
@@ -136,18 +151,18 @@ fn fetch_pull_request_titles_from(
         handles
             .into_iter()
             .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("GitHub title fetch worker panicked")))
+                handle.join().unwrap_or_else(|_| {
+                    Err(anyhow::anyhow!("GitHub pull request fetch worker panicked"))
+                })
             })
             .collect()
     });
 
-    let mut titles = HashMap::with_capacity(prs.len());
+    let mut summaries = HashMap::with_capacity(prs.len());
     let mut first_error = None;
     for result in chunk_results {
         match result {
-            Ok(batch) => titles.extend(batch),
+            Ok(batch) => summaries.extend(batch),
             Err(error) => {
                 // propagate 401 immediately so the caller can refresh and retry.
                 if github::is_unauthorized(&error) {
@@ -160,55 +175,55 @@ fn fetch_pull_request_titles_from(
         }
     }
 
-    if titles.is_empty()
+    if summaries.is_empty()
         && let Some(error) = first_error
     {
         return Err(error);
     }
 
-    Ok(titles)
+    Ok(summaries)
 }
 
-fn fetch_titles_chunk(
+fn fetch_summaries_chunk(
     agent: &ureq::Agent,
     graphql_url: &str,
     token: &str,
     chunk: &[PrKey],
-) -> Result<TitleMap> {
-    let query = build_titles_graphql_query(chunk)?;
-    let response: GraphQlTitlesResponse = agent
+) -> Result<SummaryMap> {
+    let query = build_summaries_graphql_query(chunk)?;
+    let response: GraphQlSummariesResponse = agent
         .post(graphql_url)
         .header("Authorization", format!("Bearer {token}"))
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", github::USER_AGENT)
         .send_json(GraphQlRequest { query: &query })
-        .context("failed to fetch pull request titles from GitHub")?
+        .context("failed to fetch pull request details from GitHub")?
         .body_mut()
         .read_json()
         .context("GitHub returned an unexpected GraphQL pull request response")?;
 
-    let mut titles = HashMap::with_capacity(chunk.len());
-    parse_titles_graphql_response(chunk, response, &mut titles);
-    Ok(titles)
+    let mut summaries = HashMap::with_capacity(chunk.len());
+    parse_summaries_graphql_response(chunk, response, &mut summaries);
+    Ok(summaries)
 }
 
-fn build_titles_graphql_query(prs: &[(String, String, u64)]) -> Result<String> {
+fn build_summaries_graphql_query(prs: &[(String, String, u64)]) -> Result<String> {
     let mut query = String::from("query {\n");
     for (index, (owner, repo, number)) in prs.iter().enumerate() {
         let owner_lit = serde_json::to_string(owner).context("failed to encode owner")?;
         let repo_lit = serde_json::to_string(repo).context("failed to encode repository")?;
         query.push_str(&format!(
-            "  p{index}: repository(owner: {owner_lit}, name: {repo_lit}) {{ pullRequest(number: {number}) {{ title }} }}\n"
+            "  p{index}: repository(owner: {owner_lit}, name: {repo_lit}) {{ pullRequest(number: {number}) {{ title state }} }}\n"
         ));
     }
     query.push('}');
     Ok(query)
 }
 
-fn parse_titles_graphql_response(
+fn parse_summaries_graphql_response(
     chunk: &[(String, String, u64)],
-    response: GraphQlTitlesResponse,
-    out: &mut HashMap<(String, String, u64), String>,
+    response: GraphQlSummariesResponse,
+    out: &mut SummaryMap,
 ) {
     let Some(data) = response.data else {
         return;
@@ -220,9 +235,14 @@ fn parse_titles_graphql_response(
             && let Some(pr) = &repo.pull_request
         {
             let trimmed = pr.title.trim();
-            if !trimmed.is_empty() {
-                out.insert(key.clone(), trimmed.to_string());
-            }
+            let title = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            out.insert(
+                key.clone(),
+                PullRequestSummary {
+                    title,
+                    state: pr.state,
+                },
+            );
         }
     }
 }
@@ -233,7 +253,7 @@ struct GraphQlRequest<'a> {
 }
 
 #[derive(Deserialize)]
-struct GraphQlTitlesResponse {
+struct GraphQlSummariesResponse {
     #[serde(default)]
     data: Option<HashMap<String, Option<GraphQlRepo>>>,
 }
@@ -247,6 +267,7 @@ struct GraphQlRepo {
 #[derive(Deserialize)]
 struct GraphQlPullRequest {
     title: String,
+    state: PullRequestState,
 }
 
 impl From<SearchItem> for PullRequest {
@@ -379,37 +400,52 @@ mod tests {
     }
 
     #[test]
-    fn builds_and_parses_batched_graphql_pr_titles_with_partial_nulls() {
+    fn builds_and_parses_batched_graphql_pr_summaries_with_partial_nulls() {
         let chunk = vec![
             ("introbotai".to_string(), "surveys-page".to_string(), 11),
             ("introbotai".to_string(), "missing-repo".to_string(), 99),
             ("introbotai".to_string(), "cluster-admin".to_string(), 416),
+            ("introbotai".to_string(), "zyntra".to_string(), 14),
         ];
 
-        let query = build_titles_graphql_query(&chunk).unwrap();
+        let query = build_summaries_graphql_query(&chunk).unwrap();
         assert!(query.contains("p0: repository(owner: \"introbotai\", name: \"surveys-page\")"));
-        assert!(query.contains("pullRequest(number: 11) { title }"));
+        assert!(query.contains("pullRequest(number: 11) { title state }"));
         assert!(query.contains("p2: repository(owner: \"introbotai\", name: \"cluster-admin\")"));
 
         let json = r#"{
             "data": {
-                "p0": { "pullRequest": { "title": "Added adaptive fullscreen views" } },
+                "p0": { "pullRequest": { "title": "Added adaptive fullscreen views", "state": "OPEN" } },
                 "p1": null,
-                "p2": { "pullRequest": { "title": "Show India company ranking completion" } }
+                "p2": { "pullRequest": { "title": "Show India company ranking completion", "state": "MERGED" } },
+                "p3": { "pullRequest": { "title": "Forward webhook data", "state": "CLOSED" } }
             }
         }"#;
-        let response: GraphQlTitlesResponse = serde_json::from_str(json).unwrap();
+        let response: GraphQlSummariesResponse = serde_json::from_str(json).unwrap();
         let mut out = HashMap::new();
-        parse_titles_graphql_response(&chunk, response, &mut out);
+        parse_summaries_graphql_response(&chunk, response, &mut out);
 
         assert_eq!(
-            out.get(&chunk[0]).map(String::as_str),
-            Some("Added adaptive fullscreen views")
+            out.get(&chunk[0]),
+            Some(&PullRequestSummary {
+                title: Some("Added adaptive fullscreen views".to_string()),
+                state: PullRequestState::Open,
+            })
         );
         assert!(!out.contains_key(&chunk[1]));
         assert_eq!(
-            out.get(&chunk[2]).map(String::as_str),
-            Some("Show India company ranking completion")
+            out.get(&chunk[2]),
+            Some(&PullRequestSummary {
+                title: Some("Show India company ranking completion".to_string()),
+                state: PullRequestState::Merged,
+            })
+        );
+        assert_eq!(
+            out.get(&chunk[3]),
+            Some(&PullRequestSummary {
+                title: Some("Forward webhook data".to_string()),
+                state: PullRequestState::Closed,
+            })
         );
     }
 
@@ -462,9 +498,10 @@ mod tests {
                     let start = if is_second_batch { 41 } else { 1 };
                     let entries: Vec<String> = (0..count)
                         .map(|i| {
+                            let number = start + i;
+                            let state = if number == 45 { "MERGED" } else { "OPEN" };
                             format!(
-                                "\"p{i}\": {{\"pullRequest\": {{\"title\": \"PR #{}\"}}}}",
-                                start + i
+                                "\"p{i}\": {{\"pullRequest\": {{\"title\": \"PR #{number}\", \"state\": \"{state}\"}}}}"
                             )
                         })
                         .collect();
@@ -482,11 +519,23 @@ mod tests {
         });
 
         let url = format!("http://{addr}/graphql");
-        let titles = fetch_pull_request_titles_from(&url, "gho_test", &prs).unwrap();
+        let summaries = fetch_pull_request_summaries_from(&url, "gho_test", &prs).unwrap();
         server.join().unwrap();
 
-        assert_eq!(titles.len(), 45);
-        assert_eq!(titles.get(&prs[0]).map(String::as_str), Some("PR #1"));
-        assert_eq!(titles.get(&prs[44]).map(String::as_str), Some("PR #45"));
+        assert_eq!(summaries.len(), 45);
+        assert_eq!(
+            summaries.get(&prs[0]),
+            Some(&PullRequestSummary {
+                title: Some("PR #1".to_string()),
+                state: PullRequestState::Open,
+            })
+        );
+        assert_eq!(
+            summaries.get(&prs[44]),
+            Some(&PullRequestSummary {
+                title: Some("PR #45".to_string()),
+                state: PullRequestState::Merged,
+            })
+        );
     }
 }

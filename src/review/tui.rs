@@ -39,7 +39,9 @@ use tui_input::backend::crossterm::EventHandler;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::{APPROVED_REPLY, CHANGES_REQUESTED_REPLY, ReviewData, ReviewPost, ReviewStatus};
+use super::{
+    APPROVED_REPLY, CHANGES_REQUESTED_REPLY, RefreshOutcome, ReviewData, ReviewPost, ReviewStatus,
+};
 
 const SPACING: usize = 2;
 const SPACES: &str = "  ";
@@ -60,7 +62,7 @@ const SELECTION_BG: Color = Color::Rgb(45, 74, 110);
 const SELECTION_FG: Color = Color::Rgb(205, 214, 244);
 
 pub type LoadReviewFn = Arc<dyn Fn() -> Result<ReviewData> + Send + Sync>;
-pub type FetchOlderFn = Arc<dyn Fn() -> Result<usize> + Send + Sync>;
+pub type RefreshReviewFn = Arc<dyn Fn() -> Result<RefreshOutcome> + Send + Sync>;
 pub type ReplyFn = Arc<dyn Fn(&ReviewPost, &str) -> Result<()> + Send + Sync>;
 pub type OpenFn = Arc<dyn Fn(&str) -> Result<()>>;
 
@@ -73,19 +75,12 @@ pub enum ReviewOutcome {
 pub fn run_review_tui(
     target_group_label: &str,
     load: LoadReviewFn,
-    fetch_older: FetchOlderFn,
+    refresh: RefreshReviewFn,
     live_updates: Receiver<ReviewData>,
     reply: ReplyFn,
     open: OpenFn,
 ) -> Result<ReviewOutcome> {
-    let mut app = App::new_loading(
-        target_group_label,
-        load,
-        fetch_older,
-        live_updates,
-        reply,
-        open,
-    );
+    let mut app = App::new_loading(target_group_label, load, refresh, live_updates, reply, open);
     ratatui::run(|terminal| {
         let _mouse = MouseCaptureGuard::enable()?;
         app.run(terminal)
@@ -184,6 +179,7 @@ enum Notice {
 struct InFlightReply {
     message_id: String,
     reference: String,
+    target_status: Option<ReviewStatus>,
     success_notice: String,
     receiver: Receiver<Result<()>>,
 }
@@ -222,11 +218,11 @@ struct App {
     repository_width: usize,
     sender_width: usize,
     title_width: usize,
-    fetch_older: FetchOlderFn,
+    refresh: RefreshReviewFn,
     live_updates: Receiver<ReviewData>,
     reply: ReplyFn,
     open: OpenFn,
-    older_fetch: Option<Receiver<Result<usize>>>,
+    refresh_in_flight: Option<Receiver<Result<RefreshOutcome>>>,
     spinner: usize,
     notice: Option<Notice>,
     opened: Vec<String>,
@@ -236,7 +232,7 @@ impl App {
     fn new_loading(
         target_group_label: &str,
         load: LoadReviewFn,
-        fetch_older: FetchOlderFn,
+        refresh: RefreshReviewFn,
         live_updates: Receiver<ReviewData>,
         reply: ReplyFn,
         open: OpenFn,
@@ -273,11 +269,11 @@ impl App {
             repository_width: "REPOSITORY".len(),
             sender_width: "SENT BY".len(),
             title_width: "TITLE".len(),
-            fetch_older,
+            refresh,
             live_updates,
             reply,
             open,
-            older_fetch: None,
+            refresh_in_flight: None,
             spinner: 0,
             notice: None,
             opened: Vec::new(),
@@ -288,7 +284,7 @@ impl App {
     fn new_browsing(
         group_name: &str,
         posts: Vec<ReviewPost>,
-        fetch_older: FetchOlderFn,
+        refresh: RefreshReviewFn,
         live_updates: Receiver<ReviewData>,
         reply: ReplyFn,
         open: OpenFn,
@@ -320,11 +316,11 @@ impl App {
             repository_width: "REPOSITORY".len(),
             sender_width: "SENT BY".len(),
             title_width: "TITLE".len(),
-            fetch_older,
+            refresh,
             live_updates,
             reply,
             open,
-            older_fetch: None,
+            refresh_in_flight: None,
             spinner: 0,
             notice: None,
             opened: Vec::new(),
@@ -385,7 +381,7 @@ impl App {
                 event::read()?
             } else {
                 if matches!(self.phase, Phase::Loading { .. })
-                    || self.older_fetch.is_some()
+                    || self.refresh_in_flight.is_some()
                     || !self.in_flight_replies.is_empty()
                 {
                     self.spinner = self.spinner.wrapping_add(1);
@@ -462,7 +458,7 @@ impl App {
             },
             Phase::Browsing => {
                 self.drain_live_updates();
-                self.check_older_fetch();
+                self.check_refresh();
                 self.check_in_flight_replies();
                 Action::Continue
             }
@@ -480,12 +476,18 @@ impl App {
         for reply in self.in_flight_replies.drain(..) {
             match reply.receiver.try_recv() {
                 Ok(Ok(())) => {
-                    self.pending_replies.remove(&reply.message_id);
+                    // keep any optimistic status in `pending_replies` until an
+                    // authoritative WhatsApp snapshot arrives with the updated
+                    // status, preventing a split-second flicker back to the old tab.
                     self.notice = Some(Notice::Info(reply.success_notice));
                     changed = true;
                 }
                 Ok(Err(error)) => {
-                    self.pending_replies.remove(&reply.message_id);
+                    if let Some(expected) = reply.target_status
+                        && self.pending_replies.get(&reply.message_id) == Some(&expected)
+                    {
+                        self.pending_replies.remove(&reply.message_id);
+                    }
                     self.notice = Some(Notice::Error(format!(
                         "reply failed for {}: {error:#}",
                         reply.reference
@@ -493,7 +495,11 @@ impl App {
                     changed = true;
                 }
                 Err(TryRecvError::Disconnected) => {
-                    self.pending_replies.remove(&reply.message_id);
+                    if let Some(expected) = reply.target_status
+                        && self.pending_replies.get(&reply.message_id) == Some(&expected)
+                    {
+                        self.pending_replies.remove(&reply.message_id);
+                    }
                     self.notice = Some(Notice::Error(format!(
                         "reply failed for {}",
                         reply.reference
@@ -516,6 +522,22 @@ impl App {
     fn apply_data(&mut self, data: ReviewData) {
         self.group_name = data.group_name;
         self.base_posts = data.posts;
+        // retire optimistic status overrides once the authoritative WhatsApp
+        // snapshot reflects the expected status (or the post is no longer present
+        // and no reply is still in flight for it).
+        self.pending_replies.retain(|message_id, expected_status| {
+            match self
+                .base_posts
+                .iter()
+                .find(|post| post.message_id == *message_id)
+            {
+                Some(post) => post.status != *expected_status,
+                None => self
+                    .in_flight_replies
+                    .iter()
+                    .any(|reply| reply.message_id == *message_id),
+            }
+        });
         self.rebuild_effective_posts();
     }
 
@@ -802,6 +824,7 @@ impl App {
         self.in_flight_replies.push(InFlightReply {
             message_id,
             reference,
+            target_status,
             success_notice,
             receiver,
         });
@@ -877,9 +900,9 @@ impl App {
                         self.offset = self.max_offset;
                         Action::Continue
                     }
-                    // shift+r requests older history from the primary phone.
+                    // shift+r refreshes WhatsApp messages + GitHub PR statuses and titles.
                     KeyCode::Char('R') => {
-                        self.start_older_fetch();
+                        self.start_refresh();
                         Action::Continue
                     }
                     _ => {
@@ -986,40 +1009,46 @@ impl App {
         self.offset = next as usize;
     }
 
-    fn start_older_fetch(&mut self) {
-        if self.older_fetch.is_some() {
+    fn start_refresh(&mut self) {
+        if self.refresh_in_flight.is_some() {
             return;
         }
         let (sender, receiver) = mpsc::channel();
-        let fetch_older = Arc::clone(&self.fetch_older);
+        let refresh = Arc::clone(&self.refresh);
         thread::spawn(move || {
-            let _ = sender.send(fetch_older());
+            let _ = sender.send(refresh());
         });
 
-        self.older_fetch = Some(receiver);
+        self.refresh_in_flight = Some(receiver);
         self.spinner = 0;
-        self.notice = None;
+        self.notice = Some(Notice::Info("refreshing PRs and messages…".to_string()));
     }
 
-    fn check_older_fetch(&mut self) {
-        let received = self.older_fetch.as_ref().map(Receiver::try_recv);
+    fn check_refresh(&mut self) {
+        let received = self.refresh_in_flight.as_ref().map(Receiver::try_recv);
         match received {
-            Some(Ok(Ok(added))) => {
-                self.older_fetch = None;
-                let message = if added == 0 {
-                    "no older messages returned from phone".to_string()
+            Some(Ok(Ok(outcome))) => {
+                self.refresh_in_flight = None;
+                self.apply_data(outcome.data);
+                let message = if outcome.added_messages == 0 {
+                    "refreshed".to_string()
                 } else {
-                    format!("loaded {added} older messages")
+                    let noun = if outcome.added_messages == 1 {
+                        "message"
+                    } else {
+                        "messages"
+                    };
+                    format!("refreshed (+{} {noun})", outcome.added_messages)
                 };
                 self.notice = Some(Notice::Info(message));
             }
             Some(Ok(Err(error))) => {
-                self.older_fetch = None;
-                self.notice = Some(Notice::Error(format!("history sync failed: {error}")));
+                self.refresh_in_flight = None;
+                self.notice = Some(Notice::Error(format!("refresh failed: {error:#}")));
             }
             Some(Err(TryRecvError::Disconnected)) => {
-                self.older_fetch = None;
-                self.notice = Some(Notice::Error("history sync failed".to_string()));
+                self.refresh_in_flight = None;
+                self.notice = Some(Notice::Error("refresh failed".to_string()));
             }
             Some(Err(TryRecvError::Empty)) | None => {}
         }
@@ -1511,7 +1540,7 @@ impl App {
                 ("no pull requests match your search in this list", WARNING)
             } else if self.posts.is_empty() {
                 (
-                    "no PR review messages found yet — press R to fetch older history",
+                    "no open PR review messages found — press R to refresh",
                     MUTED,
                 )
             } else {
@@ -1629,7 +1658,7 @@ impl App {
         }
         spans.extend([
             Span::styled("R", key),
-            Span::styled(" older history · ", hint),
+            Span::styled(" refresh · ", hint),
             Span::styled("enter", key),
             Span::styled(" actions · ", hint),
             Span::styled("esc", Style::new().fg(WARNING).add_modifier(Modifier::BOLD)),
@@ -1658,7 +1687,7 @@ impl App {
         });
 
         let mut spans = Vec::new();
-        if self.older_fetch.is_some() || !self.in_flight_replies.is_empty() {
+        if self.refresh_in_flight.is_some() || !self.in_flight_replies.is_empty() {
             let frame = SPINNER[self.spinner % SPINNER.len()];
             spans.push(Span::styled(format!(" {frame}"), Style::new().fg(WARNING)));
         }
@@ -1857,6 +1886,18 @@ mod tests {
         app.handle_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
     }
 
+    fn idle_refresh() -> RefreshReviewFn {
+        Arc::new(|| {
+            Ok(RefreshOutcome {
+                data: ReviewData {
+                    group_name: "INT: Introbot Tech Team".to_string(),
+                    posts: Vec::new(),
+                },
+                added_messages: 0,
+            })
+        })
+    }
+
     fn wait_for_replies(app: &mut App) {
         for _ in 0..400 {
             app.poll_background();
@@ -1874,7 +1915,7 @@ mod tests {
         let mut app = App::new_browsing(
             "INT: Introbot Tech Team",
             sample_posts(),
-            Arc::new(|| Ok(0)),
+            idle_refresh(),
             rx,
             Arc::new(|_, _| Ok(())),
             Arc::new(|_| Ok(())),
@@ -1983,7 +2024,7 @@ mod tests {
         let mut app = App::new_browsing(
             "INT: Introbot Tech Team",
             posts.clone(),
-            Arc::new(|| Ok(0)),
+            idle_refresh(),
             rx,
             reply_fn,
             open_fn,
@@ -2057,7 +2098,7 @@ mod tests {
         let mut app = App::new_browsing(
             "INT: Introbot Tech Team",
             sample_posts(),
-            Arc::new(|| Ok(0)),
+            idle_refresh(),
             rx,
             Arc::new(|_, _| anyhow::bail!("network timeout")),
             Arc::new(|_| Ok(())),
@@ -2089,7 +2130,7 @@ mod tests {
         let mut app = App::new_browsing(
             "INT: Introbot Tech Team",
             sample_posts(),
-            Arc::new(|| Ok(0)),
+            idle_refresh(),
             rx,
             Arc::new(|_, _| Ok(())),
             Arc::new(|_| Ok(())),
@@ -2126,7 +2167,7 @@ mod tests {
         let mut app = App::new_browsing(
             "INT: Introbot Tech Team",
             sample_posts(),
-            Arc::new(|| Ok(0)),
+            idle_refresh(),
             rx,
             reply_fn,
             Arc::new(|_| Ok(())),
@@ -2183,6 +2224,114 @@ mod tests {
             Some(Notice::Info(
                 "replied to introbotai/cluster-admin#416".to_string()
             ))
+        );
+    }
+
+    #[test]
+    fn approved_pr_does_not_flicker_back_before_authoritative_snapshot_arrives() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new_browsing(
+            "INT: Introbot Tech Team",
+            sample_posts(),
+            idle_refresh(),
+            rx,
+            Arc::new(|_, _| Ok(())),
+            Arc::new(|_| Ok(())),
+        );
+
+        // Approve m1; reply finishes immediately before any live snapshot lands.
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('1'));
+        wait_for_replies(&mut app);
+
+        assert_eq!(
+            app.count_for_tab(ReviewStatus::ToBeReviewed),
+            0,
+            "m1 must not flicker back into ToBeReviewed when reply finishes ahead of snapshot"
+        );
+        assert_eq!(app.count_for_tab(ReviewStatus::Approved), 2);
+
+        // Even if a stale pre-reply snapshot arrives next, m1 must still not flicker back.
+        tx.send(ReviewData {
+            group_name: "INT: Introbot Tech Team".to_string(),
+            posts: sample_posts(),
+        })
+        .unwrap();
+        app.poll_background();
+        assert_eq!(app.count_for_tab(ReviewStatus::ToBeReviewed), 0);
+        assert_eq!(app.count_for_tab(ReviewStatus::Approved), 2);
+        assert!(app.pending_replies.contains_key("m1"));
+
+        // Once the authoritative snapshot carrying Approved arrives, pending override retires.
+        let mut updated = sample_posts();
+        updated[0].status = ReviewStatus::Approved;
+        updated[0].has_approved_reply = true;
+        tx.send(ReviewData {
+            group_name: "INT: Introbot Tech Team".to_string(),
+            posts: updated,
+        })
+        .unwrap();
+        app.poll_background();
+        assert_eq!(app.count_for_tab(ReviewStatus::ToBeReviewed), 0);
+        assert_eq!(app.count_for_tab(ReviewStatus::Approved), 2);
+        assert!(app.pending_replies.is_empty());
+    }
+
+    #[test]
+    fn shift_r_refreshes_pr_titles_statuses_and_messages() {
+        let (_tx, rx) = mpsc::channel();
+        let refreshed_posts = vec![sample_post(
+            "m1",
+            416,
+            "cluster-admin",
+            "Tanisheesh",
+            "Renamed PR title on GitHub",
+            ReviewStatus::ToBeReviewed,
+        )];
+
+        let refresh_fn: RefreshReviewFn = {
+            let refreshed_posts = refreshed_posts.clone();
+            Arc::new(move || {
+                Ok(RefreshOutcome {
+                    data: ReviewData {
+                        group_name: "INT: Introbot Tech Team".to_string(),
+                        posts: refreshed_posts.clone(),
+                    },
+                    added_messages: 2,
+                })
+            })
+        };
+
+        let mut app = App::new_browsing(
+            "INT: Introbot Tech Team",
+            sample_posts(),
+            refresh_fn,
+            rx,
+            Arc::new(|_, _| Ok(())),
+            Arc::new(|_| Ok(())),
+        );
+
+        assert_eq!(app.posts.len(), 3);
+        press(&mut app, KeyCode::Char('R'));
+        assert!(app.refresh_in_flight.is_some());
+
+        for _ in 0..400 {
+            app.poll_background();
+            if app.refresh_in_flight.is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(app.refresh_in_flight.is_none());
+        assert_eq!(app.posts.len(), 1, "merged/closed PRs removed on refresh");
+        assert_eq!(
+            app.posts[0].title.as_deref(),
+            Some("Renamed PR title on GitHub")
+        );
+        assert_eq!(
+            app.notice,
+            Some(Notice::Info("refreshed (+2 messages)".to_string()))
         );
     }
 }

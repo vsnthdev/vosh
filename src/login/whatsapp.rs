@@ -1090,8 +1090,8 @@ pub fn build_reply_message(
 }
 
 enum ReviewCommand {
-    FetchOlder {
-        reply_tx: std_mpsc::Sender<Result<usize>>,
+    Refresh {
+        reply_tx: std_mpsc::Sender<Result<(ReviewSnapshot, usize)>>,
     },
     Reply {
         request: ReplyRequest,
@@ -1100,8 +1100,7 @@ enum ReviewCommand {
 }
 
 /// live WhatsApp session for `vosh review` that keeps streaming live messages
-/// and history sync updates while supporting on-demand older history pulls and
-/// quoted replies.
+/// and history sync updates while supporting full refreshes and quoted replies.
 pub struct ReviewSession {
     pub initial: ReviewSnapshot,
     pub updates_rx: std_mpsc::Receiver<ReviewSnapshot>,
@@ -1110,21 +1109,22 @@ pub struct ReviewSession {
 }
 
 impl ReviewSession {
-    /// requests an older batch of messages for the tech group from the primary
-    /// phone via PDO `fetch_message_history`, returning how many new messages landed.
-    pub fn fetch_older_history(&self) -> Result<usize> {
+    /// pulls any additional messages from the primary phone via PDO
+    /// `fetch_message_history` and returns a fresh [`ReviewSnapshot`] together
+    /// with the number of newly added messages.
+    pub fn refresh(&self) -> Result<(ReviewSnapshot, usize)> {
         let cmd_tx = self
             .cmd_tx
             .as_ref()
             .context("WhatsApp session is no longer active")?;
         let (reply_tx, reply_rx) = std_mpsc::channel();
         cmd_tx
-            .send(ReviewCommand::FetchOlder { reply_tx })
-            .map_err(|_| anyhow::anyhow!("WhatsApp session closed before fetching history"))?;
+            .send(ReviewCommand::Refresh { reply_tx })
+            .map_err(|_| anyhow::anyhow!("WhatsApp session closed before refreshing"))?;
 
         reply_rx
             .recv()
-            .context("WhatsApp session terminated while fetching older history")?
+            .context("WhatsApp session terminated while refreshing")?
     }
 
     /// sends a quoted reply to a PR review message in the tech group, waits for
@@ -1461,7 +1461,7 @@ async fn review_session_worker(
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(ReviewCommand::FetchOlder { reply_tx }) => {
+                    Some(ReviewCommand::Refresh { reply_tx }) => {
                         let result = pull_older_history_batch(
                             &client,
                             &group_jid,
@@ -1472,8 +1472,8 @@ async fn review_session_worker(
                         .await;
                         save_contacts_best_effort(&contacts_cache, &contacts_path);
                         save_messages_best_effort(&message_store, &messages_path);
-                        let _ = updates_tx.send(build_snapshot(&members));
-                        let _ = reply_tx.send(result);
+                        let response = result.map(|added| (build_snapshot(&members), added));
+                        let _ = reply_tx.send(response);
                     }
                     Some(ReviewCommand::Reply { request, reply_tx }) => {
                         let result = send_group_quoted_reply(
