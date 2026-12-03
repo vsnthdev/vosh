@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::github;
 use crate::login::github as github_auth;
 use crate::login::whatsapp::{
-    self, ReplyRequest, ReviewSession, ReviewSnapshot, SenderDirectory, StoredGroupMessage,
-    TARGET_TECH_GROUP,
+    self, ReplyRequest, ReplyTarget, ReviewSession, ReviewSnapshot, SenderDirectory,
+    StoredGroupMessage, TARGET_TECH_GROUP,
 };
 use crate::pulls::{self, PullRequestState, PullRequestSummary};
 
@@ -168,10 +168,14 @@ impl ReviewStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewPost {
+    /// representative (newest) WhatsApp message for this pull request.
     pub message_id: String,
     pub raw_text: String,
     pub sender_jid: Option<String>,
     pub from_me: bool,
+    /// every WhatsApp review-request message posted for this pull request;
+    /// replies and decisions are applied to each of them.
+    pub targets: Vec<ReplyTarget>,
     pub owner: String,
     pub repository: String,
     /// canonical GitHub repo slug parsed from the PR URL (used for GitHub API lookups).
@@ -313,13 +317,7 @@ pub fn run() -> Result<()> {
             let session = guard
                 .as_ref()
                 .context("WhatsApp session is not connected")?;
-            session.reply_to_message(ReplyRequest {
-                target_message_id: post.message_id.clone(),
-                target_sender_jid: post.sender_jid.clone(),
-                target_from_me: post.from_me,
-                target_text: post.raw_text.clone(),
-                reply_text: reply_text.to_string(),
-            })
+            session.reply_to_message(build_reply_request(post, reply_text))
         })
     };
 
@@ -521,17 +519,52 @@ pub fn collect_review_posts(
     });
 
     let mut posts: Vec<ReviewPost> = Vec::new();
-    let mut index_by_id: HashMap<String, usize> = HashMap::new();
+    let mut index_by_key: HashMap<PrKey, usize> = HashMap::new();
+    let mut key_by_message_id: HashMap<String, PrKey> = HashMap::new();
 
     for msg in &ordered {
-        if let Some(parsed) = parse_pr_review_message(&msg.text) {
+        let Some(parsed) = parse_pr_review_message(&msg.text) else {
+            continue;
+        };
+
+        let key = (
+            parsed.owner.clone(),
+            parsed.url_repository.clone(),
+            parsed.number,
+        );
+        key_by_message_id.insert(msg.id.clone(), key.clone());
+
+        let target = ReplyTarget {
+            message_id: msg.id.clone(),
+            sender_jid: msg.sender_jid.clone(),
+            from_me: msg.from_me,
+            text: msg.text.clone(),
+        };
+
+        if let Some(&idx) = index_by_key.get(&key) {
+            // duplicate review request for a PR already posted in the group:
+            // keep a single TUI row but remember every message to reply to.
+            let post = &mut posts[idx];
+            post.targets.push(target);
+            if msg.timestamp_secs >= post.timestamp_secs {
+                post.message_id = msg.id.clone();
+                post.raw_text = msg.text.clone();
+                post.sender_jid = msg.sender_jid.clone();
+                post.from_me = msg.from_me;
+                post.sender = senders.resolve(msg);
+                post.timestamp_secs = msg.timestamp_secs;
+                post.repository = parsed.repository;
+                post.url = parsed.url;
+            }
+        } else {
             let idx = posts.len();
-            index_by_id.insert(msg.id.clone(), idx);
+            index_by_key.insert(key, idx);
             posts.push(ReviewPost {
                 message_id: msg.id.clone(),
                 raw_text: msg.text.clone(),
                 sender_jid: msg.sender_jid.clone(),
                 from_me: msg.from_me,
+                targets: vec![target],
                 owner: parsed.owner,
                 repository: parsed.repository,
                 url_repository: parsed.url_repository,
@@ -556,18 +589,22 @@ pub fn collect_review_posts(
         let target_idx = msg
             .reply_to_id
             .as_deref()
-            .and_then(|id| index_by_id.get(id).copied())
+            .and_then(|id| key_by_message_id.get(id))
+            .and_then(|key| index_by_key.get(key).copied())
             .or_else(|| {
                 let quoted = msg.quoted_text.as_deref()?;
                 let parsed = parse_pr_review_message(quoted)?;
-                posts
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, post)| {
-                        post.url == parsed.url && post.timestamp_secs <= msg.timestamp_secs
-                    })
-                    .map(|(idx, _)| idx)
+                let key = (parsed.owner, parsed.url_repository, parsed.number);
+                index_by_key.get(&key).copied().or_else(|| {
+                    posts
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, post)| {
+                            post.url == parsed.url && post.timestamp_secs <= msg.timestamp_secs
+                        })
+                        .map(|(idx, _)| idx)
+                })
             });
 
         let Some(idx) = target_idx else {
@@ -596,6 +633,14 @@ pub fn collect_review_posts(
             .then_with(|| b.message_id.cmp(&a.message_id))
     });
     posts
+}
+
+/// builds a reply request that quotes every WhatsApp message for a pull request.
+fn build_reply_request(post: &ReviewPost, reply_text: &str) -> ReplyRequest {
+    ReplyRequest {
+        targets: post.targets.clone(),
+        reply_text: reply_text.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -694,6 +739,65 @@ mod tests {
         assert_eq!(posts[3].status, ReviewStatus::ToBeReviewed);
         assert!(!posts[3].has_approved_reply);
         assert!(!posts[3].has_changes_requested_reply);
+    }
+
+    #[test]
+    fn deduplicates_repeated_pr_messages_and_replies_to_every_target() {
+        let pr_416 = "*REQUEST FOR PR REVIEW*\n\n*cluster-admin*\n\nhttps://github.com/introbotai/cluster-admin/pull/416\n\n@919381882252";
+        let pr_11 = "*REQUEST FOR PR REVIEW*\n\n*surveys-page*\n\nhttps://github.com/introbotai/surveys-page/pull/11";
+
+        let messages = vec![
+            msg("d1", "Tanish", 100, pr_416, None),
+            msg("m2", "Tanish", 200, pr_11, None),
+            msg("d2", "Tanish", 300, pr_416, None),
+        ];
+
+        let posts = collect_review_posts(&messages, &SenderDirectory::default());
+        assert_eq!(
+            posts.len(),
+            2,
+            "duplicate PR messages collapse into one row"
+        );
+
+        let post_416 = posts
+            .iter()
+            .find(|post| post.number == 416)
+            .expect("cluster-admin PR present");
+        assert_eq!(
+            post_416.message_id, "d2",
+            "the newest duplicate represents the row"
+        );
+        assert_eq!(post_416.targets.len(), 2);
+        assert_eq!(post_416.targets[0].message_id, "d1");
+        assert_eq!(post_416.targets[1].message_id, "d2");
+
+        let request = build_reply_request(post_416, APPROVED_REPLY);
+        assert_eq!(request.reply_text, APPROVED_REPLY);
+        assert_eq!(
+            request
+                .targets
+                .iter()
+                .map(|target| target.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["d1", "d2"],
+            "a decision is sent to every duplicate WhatsApp message"
+        );
+    }
+
+    #[test]
+    fn reply_to_any_duplicate_message_classifies_the_single_merged_row() {
+        let pr_416 = "*REQUEST FOR PR REVIEW*\n\n*cluster-admin*\n\nhttps://github.com/introbotai/cluster-admin/pull/416\n\n@919381882252";
+
+        let messages = vec![
+            msg("d1", "Tanish", 100, pr_416, None),
+            msg("d2", "Tanish", 200, pr_416, None),
+            msg("r1", "Vasanth", 300, APPROVED_REPLY, Some("d1")),
+        ];
+
+        let posts = collect_review_posts(&messages, &SenderDirectory::default());
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].status, ReviewStatus::Approved);
+        assert!(posts[0].has_approved_reply);
     }
 
     #[test]

@@ -66,6 +66,9 @@ pub type RefreshReviewFn = Arc<dyn Fn() -> Result<RefreshOutcome> + Send + Sync>
 pub type ReplyFn = Arc<dyn Fn(&ReviewPost, &str) -> Result<()> + Send + Sync>;
 pub type OpenFn = Arc<dyn Fn(&str) -> Result<()>>;
 
+/// identity of a pull request: `(owner, repository slug, number)`.
+type PostKey = (String, String, u64);
+
 #[derive(Debug)]
 pub enum ReviewOutcome {
     Done(Vec<String>),
@@ -177,7 +180,7 @@ enum Notice {
 }
 
 struct InFlightReply {
-    message_id: String,
+    key: PostKey,
     reference: String,
     target_status: Option<ReviewStatus>,
     success_notice: String,
@@ -198,8 +201,9 @@ struct App {
     base_posts: Vec<ReviewPost>,
     /// `base_posts` with any in-flight optimistic reply decisions overlaid.
     posts: Vec<ReviewPost>,
-    /// optimistic statuses for replies currently being sent in the background.
-    pending_replies: HashMap<String, ReviewStatus>,
+    /// optimistic statuses for replies currently being sent in the background,
+    /// keyed by pull request identity so merged duplicates stay consistent.
+    pending_replies: HashMap<PostKey, ReviewStatus>,
     in_flight_replies: Vec<InFlightReply>,
     active_tab: ReviewStatus,
     tab_rects: [(ReviewStatus, Rect); 3],
@@ -484,9 +488,9 @@ impl App {
                 }
                 Ok(Err(error)) => {
                     if let Some(expected) = reply.target_status
-                        && self.pending_replies.get(&reply.message_id) == Some(&expected)
+                        && self.pending_replies.get(&reply.key) == Some(&expected)
                     {
-                        self.pending_replies.remove(&reply.message_id);
+                        self.pending_replies.remove(&reply.key);
                     }
                     self.notice = Some(Notice::Error(format!(
                         "reply failed for {}: {error:#}",
@@ -496,9 +500,9 @@ impl App {
                 }
                 Err(TryRecvError::Disconnected) => {
                     if let Some(expected) = reply.target_status
-                        && self.pending_replies.get(&reply.message_id) == Some(&expected)
+                        && self.pending_replies.get(&reply.key) == Some(&expected)
                     {
-                        self.pending_replies.remove(&reply.message_id);
+                        self.pending_replies.remove(&reply.key);
                     }
                     self.notice = Some(Notice::Error(format!(
                         "reply failed for {}",
@@ -525,24 +529,17 @@ impl App {
         // retire optimistic status overrides once the authoritative WhatsApp
         // snapshot reflects the expected status (or the post is no longer present
         // and no reply is still in flight for it).
-        self.pending_replies.retain(|message_id, expected_status| {
-            match self
-                .base_posts
-                .iter()
-                .find(|post| post.message_id == *message_id)
-            {
+        self.pending_replies.retain(|key, expected_status| {
+            match self.base_posts.iter().find(|post| post.key() == *key) {
                 Some(post) => post.status != *expected_status,
-                None => self
-                    .in_flight_replies
-                    .iter()
-                    .any(|reply| reply.message_id == *message_id),
+                None => self.in_flight_replies.iter().any(|reply| reply.key == *key),
             }
         });
         self.rebuild_effective_posts();
     }
 
     fn rebuild_effective_posts(&mut self) {
-        let previous_id = self.highlighted_message_id();
+        let previous_key = self.highlighted_key();
         let previous_pos = self.state.selected();
 
         self.posts = self
@@ -550,7 +547,7 @@ impl App {
             .iter()
             .cloned()
             .map(|mut post| {
-                if let Some(&pending_status) = self.pending_replies.get(&post.message_id) {
+                if let Some(&pending_status) = self.pending_replies.get(&post.key()) {
                     post.status = pending_status;
                     match pending_status {
                         ReviewStatus::Approved => post.has_approved_reply = true,
@@ -565,11 +562,11 @@ impl App {
         self.compute_widths();
         self.requery();
 
-        if let Some(message_id) = previous_id
+        if let Some(key) = previous_key
             && let Some(position) = self
                 .matched
                 .iter()
-                .position(|index| self.posts[*index].message_id == message_id)
+                .position(|index| self.posts[*index].key() == key)
         {
             self.state.select(Some(position));
         } else if let Some(pos) = previous_pos
@@ -808,7 +805,7 @@ impl App {
         sending_notice: String,
         success_notice: String,
     ) {
-        let message_id = post.message_id.clone();
+        let key = post.key();
         let reference = post.reference();
         let (sender, receiver) = mpsc::channel();
         let reply_fn = Arc::clone(&self.reply);
@@ -819,10 +816,10 @@ impl App {
         // apply the new status optimistically right away (for approve / changes
         // requested) and keep browsing without blocking on a fullscreen loader.
         if let Some(status) = target_status {
-            self.pending_replies.insert(message_id.clone(), status);
+            self.pending_replies.insert(key.clone(), status);
         }
         self.in_flight_replies.push(InFlightReply {
-            message_id,
+            key,
             reference,
             target_status,
             success_notice,
@@ -979,9 +976,8 @@ impl App {
             .copied()
     }
 
-    fn highlighted_message_id(&self) -> Option<String> {
-        self.selected_index()
-            .map(|index| self.posts[index].message_id.clone())
+    fn highlighted_key(&self) -> Option<PostKey> {
+        self.selected_index().map(|index| self.posts[index].key())
     }
 
     fn step(&mut self, delta: isize) {
@@ -1808,6 +1804,7 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    use crate::login::whatsapp::ReplyTarget;
     use crossterm::event::KeyEvent;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1821,11 +1818,19 @@ mod tests {
         status: ReviewStatus,
     ) -> ReviewPost {
         let url = format!("https://github.com/introbotai/{repo}/pull/{number}");
+        let raw_text = format!("*REQUEST FOR PR REVIEW*\n\n*{repo}*\n\n{url}");
+        let sender_jid = Some("919381882252@s.whatsapp.net".to_string());
         ReviewPost {
             message_id: id.to_string(),
-            raw_text: format!("*REQUEST FOR PR REVIEW*\n\n*{repo}*\n\n{url}"),
-            sender_jid: Some("919381882252@s.whatsapp.net".to_string()),
+            raw_text: raw_text.clone(),
+            sender_jid: sender_jid.clone(),
             from_me: false,
+            targets: vec![ReplyTarget {
+                message_id: id.to_string(),
+                sender_jid,
+                from_me: false,
+                text: raw_text,
+            }],
             owner: "introbotai".to_string(),
             repository: repo.to_string(),
             url_repository: repo.to_string(),
@@ -2260,7 +2265,11 @@ mod tests {
         app.poll_background();
         assert_eq!(app.count_for_tab(ReviewStatus::ToBeReviewed), 0);
         assert_eq!(app.count_for_tab(ReviewStatus::Approved), 2);
-        assert!(app.pending_replies.contains_key("m1"));
+        assert!(app.pending_replies.contains_key(&(
+            "introbotai".to_string(),
+            "cluster-admin".to_string(),
+            416
+        )));
 
         // Once the authoritative snapshot carrying Approved arrives, pending override retires.
         let mut updated = sample_posts();

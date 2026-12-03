@@ -1062,13 +1062,21 @@ pub struct ReviewSnapshot {
     pub senders: SenderDirectory,
 }
 
-/// parameters for sending a quoted WhatsApp reply to a group message.
+/// one WhatsApp message that a quoted reply should target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyTarget {
+    pub message_id: String,
+    pub sender_jid: Option<String>,
+    pub from_me: bool,
+    pub text: String,
+}
+
+/// parameters for sending a quoted WhatsApp reply. `targets` carries every
+/// WhatsApp message for the same pull request, so duplicate review-request
+/// posts all receive the same reply.
 #[derive(Debug, Clone)]
 pub struct ReplyRequest {
-    pub target_message_id: String,
-    pub target_sender_jid: Option<String>,
-    pub target_from_me: bool,
-    pub target_text: String,
+    pub targets: Vec<ReplyTarget>,
     pub reply_text: String,
 }
 
@@ -1586,17 +1594,63 @@ async fn send_group_quoted_reply(
     }
     .map(|jid| jid.to_non_ad().to_string());
 
-    let participant = request.target_sender_jid.clone().or_else(|| {
-        request
-            .target_from_me
-            .then(|| own_jid_for_mode.clone())
+    let own_push_name = {
+        let name = client.push_name();
+        let trimmed = name.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+
+    // reply once per WhatsApp message so duplicate review-request posts for the
+    // same pull request all receive the same decision.
+    let mut first_error = None;
+    for target in &request.targets {
+        if let Err(error) = send_single_quoted_reply(
+            client,
+            ack_rx,
+            group_jid,
+            group_name,
+            request,
+            target,
+            own_jid_for_mode.as_deref(),
+            own_push_name.as_deref(),
+            message_store,
+        )
+        .await
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_single_quoted_reply(
+    client: &Arc<Client>,
+    ack_rx: &mut mpsc::UnboundedReceiver<ServerAck>,
+    group_jid: &Jid,
+    group_name: &str,
+    request: &ReplyRequest,
+    target: &ReplyTarget,
+    own_jid_for_mode: Option<&str>,
+    own_push_name: Option<&str>,
+    message_store: &Arc<StdMutex<MessageStore>>,
+) -> Result<()> {
+    let participant = target.sender_jid.clone().or_else(|| {
+        target
+            .from_me
+            .then(|| own_jid_for_mode.map(str::to_string))
             .flatten()
     });
 
     let message = build_reply_message(
-        &request.target_message_id,
+        &target.message_id,
         participant,
-        &request.target_text,
+        &target.text,
         &request.reply_text,
     );
 
@@ -1628,12 +1682,6 @@ async fn send_group_quoted_reply(
         ack_result?;
     }
 
-    let own_push_name = {
-        let name = client.push_name();
-        let trimmed = name.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    };
-
     // persist our reply locally so `vosh review` reclassifies the PR immediately.
     message_store
         .lock()
@@ -1641,14 +1689,14 @@ async fn send_group_quoted_reply(
         .upsert(StoredGroupMessage {
             id: sent_id.to_string(),
             chat_jid: group_jid.to_non_ad().to_string(),
-            sender_jid: own_jid_for_mode,
+            sender_jid: own_jid_for_mode.map(str::to_string),
             sender_alt_jid: client.pn().map(|jid| jid.to_non_ad().to_string()),
-            push_name: own_push_name,
+            push_name: own_push_name.map(str::to_string),
             from_me: true,
             timestamp_secs: confirmed_ts,
             text: request.reply_text.clone(),
-            reply_to_id: Some(request.target_message_id.clone()),
-            quoted_text: Some(request.target_text.clone()),
+            reply_to_id: Some(target.message_id.clone()),
+            quoted_text: Some(target.text.clone()),
         });
 
     Ok(())
