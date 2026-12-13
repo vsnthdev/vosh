@@ -32,6 +32,8 @@ pub enum PullRequestState {
 pub struct PullRequestSummary {
     pub title: Option<String>,
     pub state: PullRequestState,
+    /// number of files changed by the pull request.
+    pub changed_files: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,7 +215,7 @@ fn build_summaries_graphql_query(prs: &[(String, String, u64)]) -> Result<String
         let owner_lit = serde_json::to_string(owner).context("failed to encode owner")?;
         let repo_lit = serde_json::to_string(repo).context("failed to encode repository")?;
         query.push_str(&format!(
-            "  p{index}: repository(owner: {owner_lit}, name: {repo_lit}) {{ pullRequest(number: {number}) {{ title state }} }}\n"
+            "  p{index}: repository(owner: {owner_lit}, name: {repo_lit}) {{ pullRequest(number: {number}) {{ title state changedFiles }} }}\n"
         ));
     }
     query.push('}');
@@ -241,6 +243,7 @@ fn parse_summaries_graphql_response(
                 PullRequestSummary {
                     title,
                     state: pr.state,
+                    changed_files: pr.changed_files,
                 },
             );
         }
@@ -268,6 +271,8 @@ struct GraphQlRepo {
 struct GraphQlPullRequest {
     title: String,
     state: PullRequestState,
+    #[serde(rename = "changedFiles", default)]
+    changed_files: Option<u32>,
 }
 
 impl From<SearchItem> for PullRequest {
@@ -410,15 +415,15 @@ mod tests {
 
         let query = build_summaries_graphql_query(&chunk).unwrap();
         assert!(query.contains("p0: repository(owner: \"introbotai\", name: \"surveys-page\")"));
-        assert!(query.contains("pullRequest(number: 11) { title state }"));
+        assert!(query.contains("pullRequest(number: 11) { title state changedFiles }"));
         assert!(query.contains("p2: repository(owner: \"introbotai\", name: \"cluster-admin\")"));
 
         let json = r#"{
             "data": {
-                "p0": { "pullRequest": { "title": "Added adaptive fullscreen views", "state": "OPEN" } },
+                "p0": { "pullRequest": { "title": "Added adaptive fullscreen views", "state": "OPEN", "changedFiles": 12 } },
                 "p1": null,
-                "p2": { "pullRequest": { "title": "Show India company ranking completion", "state": "MERGED" } },
-                "p3": { "pullRequest": { "title": "Forward webhook data", "state": "CLOSED" } }
+                "p2": { "pullRequest": { "title": "Show India company ranking completion", "state": "MERGED", "changedFiles": 3 } },
+                "p3": { "pullRequest": { "title": "Forward webhook data", "state": "CLOSED", "changedFiles": 1 } }
             }
         }"#;
         let response: GraphQlSummariesResponse = serde_json::from_str(json).unwrap();
@@ -430,6 +435,7 @@ mod tests {
             Some(&PullRequestSummary {
                 title: Some("Added adaptive fullscreen views".to_string()),
                 state: PullRequestState::Open,
+                changed_files: Some(12),
             })
         );
         assert!(!out.contains_key(&chunk[1]));
@@ -438,6 +444,7 @@ mod tests {
             Some(&PullRequestSummary {
                 title: Some("Show India company ranking completion".to_string()),
                 state: PullRequestState::Merged,
+                changed_files: Some(3),
             })
         );
         assert_eq!(
@@ -445,6 +452,7 @@ mod tests {
             Some(&PullRequestSummary {
                 title: Some("Forward webhook data".to_string()),
                 state: PullRequestState::Closed,
+                changed_files: Some(1),
             })
         );
     }
@@ -501,7 +509,7 @@ mod tests {
                             let number = start + i;
                             let state = if number == 45 { "MERGED" } else { "OPEN" };
                             format!(
-                                "\"p{i}\": {{\"pullRequest\": {{\"title\": \"PR #{number}\", \"state\": \"{state}\"}}}}"
+                                "\"p{i}\": {{\"pullRequest\": {{\"title\": \"PR #{number}\", \"state\": \"{state}\", \"changedFiles\": {number}}}}}"
                             )
                         })
                         .collect();
@@ -528,6 +536,7 @@ mod tests {
             Some(&PullRequestSummary {
                 title: Some("PR #1".to_string()),
                 state: PullRequestState::Open,
+                changed_files: Some(1),
             })
         );
         assert_eq!(
@@ -535,6 +544,7 @@ mod tests {
             Some(&PullRequestSummary {
                 title: Some("PR #45".to_string()),
                 state: PullRequestState::Merged,
+                changed_files: Some(45),
             })
         );
     }

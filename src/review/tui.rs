@@ -222,6 +222,7 @@ struct App {
     repository_width: usize,
     sender_width: usize,
     title_width: usize,
+    files_width: usize,
     refresh: RefreshReviewFn,
     live_updates: Receiver<ReviewData>,
     reply: ReplyFn,
@@ -273,6 +274,7 @@ impl App {
             repository_width: "REPOSITORY".len(),
             sender_width: "SENT BY".len(),
             title_width: "TITLE".len(),
+            files_width: "FILES".len(),
             refresh,
             live_updates,
             reply,
@@ -320,6 +322,7 @@ impl App {
             repository_width: "REPOSITORY".len(),
             sender_width: "SENT BY".len(),
             title_width: "TITLE".len(),
+            files_width: "FILES".len(),
             refresh,
             live_updates,
             reply,
@@ -366,6 +369,17 @@ impl App {
             .max()
             .unwrap_or(0)
             .max("TITLE".len());
+        self.files_width = self
+            .posts
+            .iter()
+            .map(|post| {
+                post.changed_files
+                    .map(|files| files.to_string().len())
+                    .unwrap_or(1)
+            })
+            .max()
+            .unwrap_or(1)
+            .max("FILES".len());
     }
 
     fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<ReviewOutcome> {
@@ -1720,24 +1734,34 @@ impl App {
 
     fn table_header(&self) -> String {
         format!(
-            "{}{SPACES}{:>number$}{SPACES}{}{SPACES}{}",
+            "{}{SPACES}{:>number$}{SPACES}{}{SPACES}{}{SPACES}{:>files$}{}",
             pad("REPOSITORY", self.repository_width),
             "#",
             pad("SENT BY", self.sender_width),
-            pad("TITLE", "TITLE".len() + TRAILING_PADDING),
+            pad("TITLE", self.title_width),
+            "FILES",
+            " ".repeat(TRAILING_PADDING),
             number = self.number_width,
+            files = self.files_width,
         )
     }
 
     fn row_line(&self, index: usize) -> String {
         let post = &self.posts[index];
+        let files = post
+            .changed_files
+            .map(|files| files.to_string())
+            .unwrap_or_else(|| "—".to_string());
         format!(
-            "{}{SPACES}{:>number$}{SPACES}{}{SPACES}{}",
+            "{}{SPACES}{:>number$}{SPACES}{}{SPACES}{}{SPACES}{:>files$}{}",
             pad(&post.repository, self.repository_width),
             post.number,
             pad(&post.sender, self.sender_width),
-            pad(post.display_title(), self.title_width + TRAILING_PADDING),
+            pad(post.display_title(), self.title_width),
+            files,
+            " ".repeat(TRAILING_PADDING),
             number = self.number_width,
+            files = self.files_width,
         )
     }
 
@@ -1746,8 +1770,9 @@ impl App {
             + self.number_width
             + self.sender_width
             + self.title_width
+            + self.files_width
             + TRAILING_PADDING
-            + SPACING * 3
+            + SPACING * 4
     }
 }
 
@@ -1831,6 +1856,7 @@ mod tests {
                 from_me: false,
                 text: raw_text,
             }],
+            changed_files: Some((number % 40 + 1) as u32),
             owner: "introbotai".to_string(),
             repository: repo.to_string(),
             url_repository: repo.to_string(),
@@ -1937,6 +1963,10 @@ mod tests {
         assert!(screen.contains("416"));
         assert!(screen.contains("Tanisheesh"));
         assert!(screen.contains("Show India company ranking completion"));
+        assert!(
+            screen.contains("17"),
+            "changed-files column shows the PR file count: {screen}"
+        );
         assert!(!screen.contains("https://github.com/"));
         assert!(!screen.contains("STATUS"));
         assert!(!screen.contains("POSTED"));
@@ -1944,7 +1974,7 @@ mod tests {
         assert!(!screen.contains("zyntra"));
 
         let mut pos = 0;
-        for header in ["REPOSITORY", "#", "SENT BY", "TITLE"] {
+        for header in ["REPOSITORY", "#", "SENT BY", "TITLE", "FILES"] {
             let found = screen[pos..]
                 .find(header)
                 .unwrap_or_else(|| panic!("missing {header} header after {pos}: {screen}"));

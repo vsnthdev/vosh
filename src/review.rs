@@ -36,6 +36,9 @@ struct DiskPrCache {
     titles: HashMap<String, String>,
     #[serde(default)]
     states: HashMap<String, PullRequestState>,
+    /// number of changed files per PR, when GitHub reported one.
+    #[serde(default)]
+    changed_files: HashMap<String, u32>,
     /// PR keys already checked against GitHub during this CLI session.
     #[serde(skip)]
     session_checked: HashSet<String>,
@@ -63,6 +66,10 @@ impl DiskPrCache {
 
     fn title(&self, key: &PrKey) -> Option<&str> {
         self.titles.get(&Self::cache_key(key)).map(String::as_str)
+    }
+
+    fn changed_files(&self, key: &PrKey) -> Option<u32> {
+        self.changed_files.get(&Self::cache_key(key)).copied()
     }
 
     fn is_closed_or_merged(&self, key: &PrKey) -> bool {
@@ -97,7 +104,13 @@ impl DiskPrCache {
             self.dirty = true;
         }
         if self.states.get(&k) != Some(&summary.state) {
-            self.states.insert(k, summary.state);
+            self.states.insert(k.clone(), summary.state);
+            self.dirty = true;
+        }
+        if let Some(files) = summary.changed_files
+            && self.changed_files.get(&k) != Some(&files)
+        {
+            self.changed_files.insert(k, files);
             self.dirty = true;
         }
     }
@@ -176,6 +189,8 @@ pub struct ReviewPost {
     /// every WhatsApp review-request message posted for this pull request;
     /// replies and decisions are applied to each of them.
     pub targets: Vec<ReplyTarget>,
+    /// number of files changed by the pull request, when GitHub reported one.
+    pub changed_files: Option<u32>,
     pub owner: String,
     pub repository: String,
     /// canonical GitHub repo slug parsed from the PR URL (used for GitHub API lookups).
@@ -397,6 +412,7 @@ where
         if let Some(title) = cache.title(&post.key()) {
             post.title = Some(title.to_string());
         }
+        post.changed_files = cache.changed_files(&post.key());
     }
 }
 
@@ -565,6 +581,7 @@ pub fn collect_review_posts(
                 sender_jid: msg.sender_jid.clone(),
                 from_me: msg.from_me,
                 targets: vec![target],
+                changed_files: None,
                 owner: parsed.owner,
                 repository: parsed.repository,
                 url_repository: parsed.url_repository,
@@ -843,6 +860,7 @@ mod tests {
                     PullRequestSummary {
                         title: Some("Added adaptive fullscreen views".to_string()),
                         state: PullRequestState::Open,
+                        changed_files: Some(12),
                     },
                 ),
                 (
@@ -850,6 +868,7 @@ mod tests {
                     PullRequestSummary {
                         title: Some("Show India company ranking completion".to_string()),
                         state: PullRequestState::Merged,
+                        changed_files: Some(3),
                     },
                 ),
                 (
@@ -857,6 +876,7 @@ mod tests {
                     PullRequestSummary {
                         title: Some("Forward webhook data".to_string()),
                         state: PullRequestState::Closed,
+                        changed_files: Some(1),
                     },
                 ),
             ]))
@@ -869,6 +889,7 @@ mod tests {
             posts1[0].title.as_deref(),
             Some("Added adaptive fullscreen views")
         );
+        assert_eq!(posts1[0].changed_files, Some(12));
 
         // Within the same session, re-hydrating does not re-fetch already-checked PRs.
         let mut posts1_again = collect_review_posts(&messages, &SenderDirectory::default());
@@ -892,6 +913,7 @@ mod tests {
                     PullRequestSummary {
                         title: Some("Updated PR title".to_string()),
                         state: PullRequestState::Open,
+                        changed_files: Some(5),
                     },
                 ),
                 (
@@ -899,6 +921,7 @@ mod tests {
                     PullRequestSummary {
                         title: Some("Forward webhook data".to_string()),
                         state: PullRequestState::Closed,
+                        changed_files: Some(1),
                     },
                 ),
             ]))
@@ -913,6 +936,7 @@ mod tests {
             posts1_refreshed[0].title.as_deref(),
             Some("Updated PR title")
         );
+        assert_eq!(posts1_refreshed[0].changed_files, Some(5));
 
         // Second CLI run from disk: MERGED #416 is skipped permanently, while OPEN #11
         // and CLOSED #14 are re-checked (e.g. #11 has since been merged!).
@@ -927,6 +951,7 @@ mod tests {
                     PullRequestSummary {
                         title: Some("Added adaptive fullscreen views".to_string()),
                         state: PullRequestState::Merged,
+                        changed_files: Some(12),
                     },
                 ),
                 (
@@ -934,6 +959,7 @@ mod tests {
                     PullRequestSummary {
                         title: Some("Forward webhook data".to_string()),
                         state: PullRequestState::Closed,
+                        changed_files: Some(1),
                     },
                 ),
             ]))
