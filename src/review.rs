@@ -18,7 +18,7 @@ use crate::login::whatsapp::{
     self, ReplyRequest, ReplyTarget, ReviewSession, ReviewSnapshot, SenderDirectory,
     StoredGroupMessage, TARGET_TECH_GROUP,
 };
-use crate::pulls::{self, PullRequestState, PullRequestSummary};
+use crate::pulls::{self, PullRequestLookup, PullRequestState, PullRequestSummary};
 
 mod tui;
 
@@ -39,6 +39,10 @@ struct DiskPrCache {
     /// number of changed files per PR, when GitHub reported one.
     #[serde(default)]
     changed_files: HashMap<String, u32>,
+    /// PRs whose repository/pull request no longer resolves on GitHub (renamed,
+    /// transferred, deleted, or inaccessible), hidden from every list.
+    #[serde(default)]
+    unavailable: HashSet<String>,
     /// PR keys already checked against GitHub during this CLI session.
     #[serde(skip)]
     session_checked: HashSet<String>,
@@ -79,6 +83,18 @@ impl DiskPrCache {
         )
     }
 
+    fn is_unavailable(&self, key: &PrKey) -> bool {
+        self.unavailable.contains(&Self::cache_key(key))
+    }
+
+    fn record_unavailable(&mut self, key: &PrKey) {
+        let k = Self::cache_key(key);
+        self.session_checked.insert(k.clone());
+        if self.unavailable.insert(k) {
+            self.dirty = true;
+        }
+    }
+
     /// Merged PRs are immutable on GitHub and skipped forever once persisted;
     /// non-merged PRs are verified live once per `vosh review` session so newly
     /// merged or closed PRs disappear immediately while avoiding redundant API calls.
@@ -97,6 +113,9 @@ impl DiskPrCache {
     fn record(&mut self, key: &PrKey, summary: PullRequestSummary) {
         let k = Self::cache_key(key);
         self.session_checked.insert(k.clone());
+        if self.unavailable.remove(&k) {
+            self.dirty = true;
+        }
         if let Some(title) = summary.title
             && self.titles.get(&k).map(String::as_str) != Some(title.as_str())
         {
@@ -377,7 +396,7 @@ fn hydrate_and_filter_open_prs(posts: &mut Vec<ReviewPost>, pr_cache: &PrCache) 
 
 fn hydrate_and_filter_open_prs_using<F>(posts: &mut Vec<ReviewPost>, pr_cache: &PrCache, fetch: F)
 where
-    F: FnOnce(&[PrKey]) -> Result<HashMap<PrKey, PullRequestSummary>>,
+    F: FnOnce(&[PrKey]) -> Result<PullRequestLookup>,
 {
     let to_fetch: Vec<PrKey> = {
         let cache = pr_cache
@@ -392,14 +411,17 @@ where
     };
 
     if !to_fetch.is_empty()
-        && let Ok(fetched) = fetch(&to_fetch)
-        && !fetched.is_empty()
+        && let Ok(lookup) = fetch(&to_fetch)
+        && (!lookup.summaries.is_empty() || !lookup.unresolved.is_empty())
     {
         let mut cache = pr_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (key, summary) in fetched {
+        for (key, summary) in lookup.summaries {
             cache.record(&key, summary);
+        }
+        for key in lookup.unresolved {
+            cache.record_unavailable(&key);
         }
         cache.save_if_dirty();
     }
@@ -407,7 +429,9 @@ where
     let cache = pr_cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    posts.retain(|post| !cache.is_closed_or_merged(&post.key()));
+    posts.retain(|post| {
+        !cache.is_closed_or_merged(&post.key()) && !cache.is_unavailable(&post.key())
+    });
     for post in posts.iter_mut() {
         if let Some(title) = cache.title(&post.key()) {
             post.title = Some(title.to_string());
@@ -416,16 +440,16 @@ where
     }
 }
 
-fn fetch_summaries_with_github_token(prs: &[PrKey]) -> Result<HashMap<PrKey, PullRequestSummary>> {
+fn fetch_summaries_with_github_token(prs: &[PrKey]) -> Result<PullRequestLookup> {
     let Some(token) = github_auth::access_token()? else {
-        return Ok(HashMap::new());
+        return Ok(PullRequestLookup::default());
     };
 
     match pulls::fetch_pull_request_summaries(&token, prs) {
-        Ok(summaries) => Ok(summaries),
+        Ok(lookup) => Ok(lookup),
         Err(error) if github::is_unauthorized(&error) => {
             let Some(fresh_token) = github_auth::refresh_access_token(&token)? else {
-                return Ok(HashMap::new());
+                return Ok(PullRequestLookup::default());
             };
             pulls::fetch_pull_request_summaries(&fresh_token, prs)
         }
@@ -449,28 +473,38 @@ fn parse_pr_review_message(text: &str) -> Option<ParsedReviewRequest> {
         .filter(|line| !line.is_empty())
         .collect();
 
-    if lines.first().copied() != Some(REVIEW_HEADER) {
+    if lines.is_empty() {
         return None;
     }
+
+    let has_header = lines.contains(&REVIEW_HEADER);
 
     let mut bold_repo: Option<&str> = None;
     let mut pr_parts: Option<(String, String, u64)> = None;
 
-    for &line in &lines[1..] {
+    // scan every line independently so neither the mention line nor the header
+    // placement is required: a review request is recognized by the header or a
+    // bold repository line next to a GitHub pull request URL.
+    for &line in &lines {
         if pr_parts.is_none()
             && let Some(parsed) = extract_github_pr_url(line)
         {
             pr_parts = Some(parsed);
-            break;
         }
         if bold_repo.is_none()
             && let Some(stripped) = line.strip_prefix('*').and_then(|s| s.strip_suffix('*'))
         {
             let trimmed = stripped.trim();
-            if !trimmed.is_empty() && !trimmed.contains('*') {
+            if !trimmed.is_empty() && !trimmed.contains('*') && trimmed != "REQUEST FOR PR REVIEW" {
                 bold_repo = Some(trimmed);
             }
         }
+    }
+
+    // require the explicit header or a bold repository line so random PR links
+    // dropped into the group are not mistaken for review requests.
+    if !has_header && bold_repo.is_none() {
+        return None;
     }
 
     let (owner, url_repository, number) = pr_parts?;
@@ -686,6 +720,38 @@ mod tests {
     }
 
     #[test]
+    fn parses_review_requests_without_mentions_and_without_header() {
+        // the mention line is optional: the exact same message without any
+        // @phone-number line must still appear in `vosh review`.
+        let without_mentions = "*REQUEST FOR PR REVIEW*\n\n*surveys-page*\n\nhttps://github.com/introbotai/surveys-page/pull/11";
+        let parsed = parse_pr_review_message(without_mentions).expect("mentions are optional");
+        assert_eq!(parsed.repository, "surveys-page");
+        assert_eq!(parsed.number, 11);
+
+        // teammates sometimes skip the header entirely and post the bold repo
+        // plus the PR link, still followed by the optional mention line.
+        let headerless = "*cluster-admin*\n\nhttps://github.com/introbotai/cluster-admin/pull/416\n\n@919381882252";
+        let parsed = parse_pr_review_message(headerless).expect("header is optional with a repo");
+        assert_eq!(parsed.owner, "introbotai");
+        assert_eq!(parsed.repository, "cluster-admin");
+        assert_eq!(parsed.number, 416);
+
+        // the header may appear after an introductory line.
+        let header_later = "please review this\n\n*REQUEST FOR PR REVIEW*\n\n*zyntra*\n\nhttps://github.com/introbotai/zyntra/pull/14";
+        let parsed = parse_pr_review_message(header_later).expect("header can appear anywhere");
+        assert_eq!(parsed.repository, "zyntra");
+        assert_eq!(parsed.number, 14);
+
+        // a bare PR link without the header or a bold repository is not a review
+        // request, so casual links are not pulled into the list.
+        assert!(
+            parse_pr_review_message("check https://github.com/introbotai/zyntra/pull/14").is_none()
+        );
+        // and neither is the approval reply text.
+        assert!(parse_pr_review_message(APPROVED_REPLY).is_none());
+    }
+
+    #[test]
     fn parses_pr_review_messages_with_or_without_mentions_and_title() {
         let with_mentions = "*REQUEST FOR PR REVIEW*\n\n*surveys-page*\n\nhttps://github.com/introbotai/surveys-page/pull/11\n\n@919381882252 @919921318237";
         let parsed = parse_pr_review_message(with_mentions).expect("should parse with mentions");
@@ -854,32 +920,35 @@ mod tests {
         let mut posts1 = collect_review_posts(&messages, &SenderDirectory::default());
         hydrate_and_filter_open_prs_using(&mut posts1, &cache1, |missing| {
             assert_eq!(missing.len(), 3);
-            Ok(HashMap::from([
-                (
-                    ("introbotai".to_string(), "surveys-page".to_string(), 11),
-                    PullRequestSummary {
-                        title: Some("Added adaptive fullscreen views".to_string()),
-                        state: PullRequestState::Open,
-                        changed_files: Some(12),
-                    },
-                ),
-                (
-                    ("introbotai".to_string(), "cluster-admin".to_string(), 416),
-                    PullRequestSummary {
-                        title: Some("Show India company ranking completion".to_string()),
-                        state: PullRequestState::Merged,
-                        changed_files: Some(3),
-                    },
-                ),
-                (
-                    ("introbotai".to_string(), "zyntra".to_string(), 14),
-                    PullRequestSummary {
-                        title: Some("Forward webhook data".to_string()),
-                        state: PullRequestState::Closed,
-                        changed_files: Some(1),
-                    },
-                ),
-            ]))
+            Ok(PullRequestLookup {
+                summaries: HashMap::from([
+                    (
+                        ("introbotai".to_string(), "surveys-page".to_string(), 11),
+                        PullRequestSummary {
+                            title: Some("Added adaptive fullscreen views".to_string()),
+                            state: PullRequestState::Open,
+                            changed_files: Some(12),
+                        },
+                    ),
+                    (
+                        ("introbotai".to_string(), "cluster-admin".to_string(), 416),
+                        PullRequestSummary {
+                            title: Some("Show India company ranking completion".to_string()),
+                            state: PullRequestState::Merged,
+                            changed_files: Some(3),
+                        },
+                    ),
+                    (
+                        ("introbotai".to_string(), "zyntra".to_string(), 14),
+                        PullRequestSummary {
+                            title: Some("Forward webhook data".to_string()),
+                            state: PullRequestState::Closed,
+                            changed_files: Some(1),
+                        },
+                    ),
+                ]),
+                unresolved: HashSet::new(),
+            })
         });
 
         // Only the OPEN PR (#11) remains; merged (#416) and closed (#14) are excluded.
@@ -907,24 +976,27 @@ mod tests {
         let mut refresh_keys = Vec::new();
         hydrate_and_filter_open_prs_using(&mut posts1_refreshed, &cache1, |missing| {
             refresh_keys = missing.to_vec();
-            Ok(HashMap::from([
-                (
-                    ("introbotai".to_string(), "surveys-page".to_string(), 11),
-                    PullRequestSummary {
-                        title: Some("Updated PR title".to_string()),
-                        state: PullRequestState::Open,
-                        changed_files: Some(5),
-                    },
-                ),
-                (
-                    ("introbotai".to_string(), "zyntra".to_string(), 14),
-                    PullRequestSummary {
-                        title: Some("Forward webhook data".to_string()),
-                        state: PullRequestState::Closed,
-                        changed_files: Some(1),
-                    },
-                ),
-            ]))
+            Ok(PullRequestLookup {
+                summaries: HashMap::from([
+                    (
+                        ("introbotai".to_string(), "surveys-page".to_string(), 11),
+                        PullRequestSummary {
+                            title: Some("Updated PR title".to_string()),
+                            state: PullRequestState::Open,
+                            changed_files: Some(5),
+                        },
+                    ),
+                    (
+                        ("introbotai".to_string(), "zyntra".to_string(), 14),
+                        PullRequestSummary {
+                            title: Some("Forward webhook data".to_string()),
+                            state: PullRequestState::Closed,
+                            changed_files: Some(1),
+                        },
+                    ),
+                ]),
+                unresolved: HashSet::new(),
+            })
         });
         assert!(!refresh_keys.contains(&(
             "introbotai".to_string(),
@@ -945,24 +1017,27 @@ mod tests {
         let mut fetched_keys = Vec::new();
         hydrate_and_filter_open_prs_using(&mut posts2, &cache2, |missing| {
             fetched_keys = missing.to_vec();
-            Ok(HashMap::from([
-                (
-                    ("introbotai".to_string(), "surveys-page".to_string(), 11),
-                    PullRequestSummary {
-                        title: Some("Added adaptive fullscreen views".to_string()),
-                        state: PullRequestState::Merged,
-                        changed_files: Some(12),
-                    },
-                ),
-                (
-                    ("introbotai".to_string(), "zyntra".to_string(), 14),
-                    PullRequestSummary {
-                        title: Some("Forward webhook data".to_string()),
-                        state: PullRequestState::Closed,
-                        changed_files: Some(1),
-                    },
-                ),
-            ]))
+            Ok(PullRequestLookup {
+                summaries: HashMap::from([
+                    (
+                        ("introbotai".to_string(), "surveys-page".to_string(), 11),
+                        PullRequestSummary {
+                            title: Some("Added adaptive fullscreen views".to_string()),
+                            state: PullRequestState::Merged,
+                            changed_files: Some(12),
+                        },
+                    ),
+                    (
+                        ("introbotai".to_string(), "zyntra".to_string(), 14),
+                        PullRequestSummary {
+                            title: Some("Forward webhook data".to_string()),
+                            state: PullRequestState::Closed,
+                            changed_files: Some(1),
+                        },
+                    ),
+                ]),
+                unresolved: HashSet::new(),
+            })
         });
 
         assert!(
@@ -974,6 +1049,82 @@ mod tests {
             posts2.is_empty(),
             "all PRs are now merged or closed and should be hidden"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hides_prs_whose_repository_or_pull_request_no_longer_resolves() {
+        let dir = std::env::temp_dir().join(format!("vosh-pr-gone-{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        let cache_path = dir.join(PR_CACHE_FILE);
+
+        let messages = vec![
+            msg(
+                "m1",
+                "Tanish",
+                100,
+                "*REQUEST FOR PR REVIEW*\n\n*ACTIVITY TRACKER*\n\nhttps://github.com/introbotai/activity-tracker/pull/1",
+                None,
+            ),
+            msg(
+                "m2",
+                "Tanish",
+                200,
+                "*REQUEST FOR PR REVIEW*\n\n*cluster-admin*\n\nhttps://github.com/introbotai/cluster-admin/pull/416",
+                None,
+            ),
+        ];
+
+        let old_key = ("introbotai".to_string(), "activity-tracker".to_string(), 1);
+        let open_key = ("introbotai".to_string(), "cluster-admin".to_string(), 416);
+
+        let cache = Arc::new(Mutex::new(DiskPrCache::load(cache_path.clone())));
+        let mut posts = collect_review_posts(&messages, &SenderDirectory::default());
+        hydrate_and_filter_open_prs_using(&mut posts, &cache, |missing| {
+            assert_eq!(missing.len(), 2);
+            Ok(PullRequestLookup {
+                summaries: HashMap::from([(
+                    open_key.clone(),
+                    PullRequestSummary {
+                        title: Some("Show India company ranking completion".to_string()),
+                        state: PullRequestState::Open,
+                        changed_files: Some(3),
+                    },
+                )]),
+                // the repository was renamed: GraphQL returns null for the old slug.
+                unresolved: HashSet::from([old_key.clone()]),
+            })
+        });
+
+        assert_eq!(posts.len(), 1, "the renamed-repo PR must be hidden");
+        assert_eq!(posts[0].number, 416);
+        assert!(cache.lock().unwrap().is_unavailable(&old_key));
+
+        // the unresolved PR is remembered as checked, so live WhatsApp updates do
+        // not trigger a GitHub lookup for it again in this session.
+        assert!(!cache.lock().unwrap().needs_fetch(&old_key));
+
+        // Shift+R clears the session check and allows a retry; once GitHub resolves
+        // it again, the PR becomes visible and the stale unavailable mark is dropped.
+        cache.lock().unwrap().clear_session_checked();
+        let mut refreshed = collect_review_posts(&messages, &SenderDirectory::default());
+        hydrate_and_filter_open_prs_using(&mut refreshed, &cache, |missing| {
+            assert!(missing.contains(&old_key));
+            Ok(PullRequestLookup {
+                summaries: HashMap::from([(
+                    old_key.clone(),
+                    PullRequestSummary {
+                        title: Some("Activity Tracker".to_string()),
+                        state: PullRequestState::Open,
+                        changed_files: Some(1),
+                    },
+                )]),
+                unresolved: HashSet::new(),
+            })
+        });
+        assert_eq!(refreshed.len(), 2);
+        assert!(!cache.lock().unwrap().is_unavailable(&old_key));
 
         let _ = fs::remove_dir_all(&dir);
     }

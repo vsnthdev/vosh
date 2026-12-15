@@ -5,10 +5,10 @@
 // "Approved", and "Changes requested") with live updates, fuzzy search,
 // horizontal panning, on-demand older history loading (`R`), and an `enter`
 // action menu to:
-//   1. Mark as approved (replies "Cleared for merging ✅" in the background)
-//   2. Mark as changes requested (replies with the standardized text in the background)
-//   3. Reply with message (type an arbitrary follow-up reply sent in the background)
-//   4. Open PR in browser
+//   1. Open PR in browser
+//   2. Reply with message (type an arbitrary follow-up reply sent in the background)
+//   3. Mark as changes requested (replies with the standardized text in the background)
+//   4. Mark as approved (replies "Cleared for merging ✅" in the background)
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -108,18 +108,18 @@ impl Drop for MouseCaptureGuard {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrActionOption {
-    MarkApproved,
-    MarkChangesRequested,
-    ReplyWithMessage,
     OpenInBrowser,
+    ReplyWithMessage,
+    MarkChangesRequested,
+    MarkApproved,
 }
 
 impl PrActionOption {
     const ALL: [Self; 4] = [
-        Self::MarkApproved,
-        Self::MarkChangesRequested,
-        Self::ReplyWithMessage,
         Self::OpenInBrowser,
+        Self::ReplyWithMessage,
+        Self::MarkChangesRequested,
+        Self::MarkApproved,
     ];
 }
 
@@ -678,19 +678,19 @@ impl App {
                         Action::Continue
                     }
                     KeyCode::Char('1') => {
-                        self.execute_action_menu_option(PrActionOption::MarkApproved);
+                        self.execute_action_menu_option(PrActionOption::OpenInBrowser);
                         Action::Continue
                     }
                     KeyCode::Char('2') => {
-                        self.execute_action_menu_option(PrActionOption::MarkChangesRequested);
-                        Action::Continue
-                    }
-                    KeyCode::Char('3') => {
                         self.execute_action_menu_option(PrActionOption::ReplyWithMessage);
                         Action::Continue
                     }
+                    KeyCode::Char('3') => {
+                        self.execute_action_menu_option(PrActionOption::MarkChangesRequested);
+                        Action::Continue
+                    }
                     KeyCode::Char('4') => {
-                        self.execute_action_menu_option(PrActionOption::OpenInBrowser);
+                        self.execute_action_menu_option(PrActionOption::MarkApproved);
                         Action::Continue
                     }
                     KeyCode::Enter => {
@@ -1274,34 +1274,34 @@ impl App {
             (
                 opt0,
                 "1",
-                "✓",
-                "Mark as approved",
-                "replies \"Cleared for merging ✅\"",
-                SUCCESS,
+                "↗",
+                "Open PR in browser",
+                "opens GitHub pull request link",
+                ACCENT,
             ),
             (
                 opt1,
                 "2",
-                "✗",
-                "Mark as changes requested",
-                "replies \"Requested additional changes...\"",
-                ERROR,
-            ),
-            (
-                opt2,
-                "3",
                 "✎",
                 "Reply with message",
                 "type a custom WhatsApp reply",
                 WARNING,
             ),
             (
+                opt2,
+                "3",
+                "✗",
+                "Mark as changes requested",
+                "replies \"Requested additional changes...\"",
+                ERROR,
+            ),
+            (
                 opt3,
                 "4",
-                "↗",
-                "Open PR in browser",
-                "opens GitHub pull request link",
-                ACCENT,
+                "✓",
+                "Mark as approved",
+                "replies \"Cleared for merging ✅\"",
+                SUCCESS,
             ),
         ];
 
@@ -2074,17 +2074,17 @@ mod tests {
         assert!(modal.contains("Reply with message"));
         assert!(modal.contains("Open PR in browser"));
 
-        // Option 4: Open PR in browser.
-        press(&mut app, KeyCode::Char('4'));
+        // Option 1: Open PR in browser.
+        press(&mut app, KeyCode::Char('1'));
         assert!(app.action_menu.is_none());
         assert_eq!(
             opened.lock().unwrap().as_slice(),
             ["https://github.com/introbotai/cluster-admin/pull/416"]
         );
 
-        // Option 1 on m1: runs in background -> stays in Phase::Browsing (no fullscreen loader!).
+        // Option 4 on m1: approve in background -> stays in Phase::Browsing (no fullscreen loader!).
         press(&mut app, KeyCode::Enter);
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('4'));
         assert!(matches!(app.phase, Phase::Browsing));
         assert_eq!(app.in_flight_replies.len(), 1);
         // m1 optimistically moved out of ToBeReviewed -> m1b (#417) is now immediately selectable!
@@ -2096,8 +2096,7 @@ mod tests {
 
         // Immediately request changes on m1b while m1 is STILL sending in background!
         press(&mut app, KeyCode::Enter);
-        press(&mut app, KeyCode::Down);
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('3'));
         assert!(matches!(app.phase, Phase::Browsing));
         assert_eq!(app.count_for_tab(ReviewStatus::ToBeReviewed), 0);
         assert_eq!(app.count_for_tab(ReviewStatus::ChangesRequested), 2);
@@ -2140,7 +2139,7 @@ mod tests {
         );
 
         press(&mut app, KeyCode::Enter);
-        press(&mut app, KeyCode::Char('1'));
+        press(&mut app, KeyCode::Char('4'));
         assert_eq!(
             app.count_for_tab(ReviewStatus::ToBeReviewed),
             0,
@@ -2208,9 +2207,9 @@ mod tests {
             Arc::new(|_| Ok(())),
         );
 
-        // Open action menu -> pick option 3 ("Reply with message").
+        // Open action menu -> pick option 2 ("Reply with message").
         press(&mut app, KeyCode::Enter);
-        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Char('2'));
         assert!(app.action_menu.is_none());
         assert!(app.reply_composer.is_some());
 
@@ -2224,8 +2223,8 @@ mod tests {
         assert!(app.action_menu.is_some());
         assert!(replies.lock().unwrap().is_empty());
 
-        // Re-open custom reply composer via option 3.
-        press(&mut app, KeyCode::Char('3'));
+        // Re-open custom reply composer via option 2.
+        press(&mut app, KeyCode::Char('2'));
         assert!(app.reply_composer.is_some());
 
         // Pressing Enter with empty input displays validation error and does not send.
@@ -2276,7 +2275,7 @@ mod tests {
 
         // Approve m1; reply finishes immediately before any live snapshot lands.
         press(&mut app, KeyCode::Enter);
-        press(&mut app, KeyCode::Char('1'));
+        press(&mut app, KeyCode::Char('4'));
         wait_for_replies(&mut app);
 
         assert_eq!(

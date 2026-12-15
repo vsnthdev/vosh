@@ -1,7 +1,7 @@
 // searches open pull requests authored by the authenticated GitHub user and
 // fetches pull request titles and states via the GitHub API.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::thread;
 
 use anyhow::{Context, Result};
@@ -18,7 +18,6 @@ const MAX_RESULTS: usize = 1000;
 const METADATA_BATCH_SIZE: usize = 40;
 
 type PrKey = (String, String, u64);
-type SummaryMap = HashMap<PrKey, PullRequestSummary>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -34,6 +33,15 @@ pub struct PullRequestSummary {
     pub state: PullRequestState,
     /// number of files changed by the pull request.
     pub changed_files: Option<u32>,
+}
+
+/// result of a batched GitHub lookup: summaries for resolvable PRs plus keys
+/// whose repository or pull request no longer exists (for example after a
+/// repository rename), which should not be shown in `vosh review`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PullRequestLookup {
+    pub summaries: HashMap<PrKey, PullRequestSummary>,
+    pub unresolved: HashSet<PrKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,9 +124,9 @@ pub fn open_pull_requests_for_author(token: &str, login: &str) -> Result<Vec<Pul
 
 /// fetches GitHub pull request titles and states (`OPEN`, `CLOSED`, `MERGED`)
 /// for a batch of `(owner, repository, number)` tuples via the GitHub GraphQL
-/// API in parallel batches. Missing or inaccessible PRs are skipped rather than
-/// failing the whole batch.
-pub fn fetch_pull_request_summaries(token: &str, prs: &[PrKey]) -> Result<SummaryMap> {
+/// API in parallel batches. PRs whose repository/pull request no longer
+/// resolves are reported in `unresolved` instead of failing the whole batch.
+pub fn fetch_pull_request_summaries(token: &str, prs: &[PrKey]) -> Result<PullRequestLookup> {
     fetch_pull_request_summaries_from(GRAPHQL_URL, token, prs)
 }
 
@@ -126,9 +134,9 @@ fn fetch_pull_request_summaries_from(
     graphql_url: &str,
     token: &str,
     prs: &[PrKey],
-) -> Result<SummaryMap> {
+) -> Result<PullRequestLookup> {
     if prs.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(PullRequestLookup::default());
     }
 
     let chunks: Vec<&[PrKey]> = prs.chunks(METADATA_BATCH_SIZE).collect();
@@ -139,7 +147,7 @@ fn fetch_pull_request_summaries_from(
 
     // execute multiple GraphQL batches in parallel so large uncached lists
     // complete in a single round-trip window.
-    let chunk_results: Vec<Result<SummaryMap>> = thread::scope(|scope| {
+    let chunk_results: Vec<Result<PullRequestLookup>> = thread::scope(|scope| {
         let handles: Vec<_> = chunks
             .into_iter()
             .map(|chunk| {
@@ -160,11 +168,17 @@ fn fetch_pull_request_summaries_from(
             .collect()
     });
 
-    let mut summaries = HashMap::with_capacity(prs.len());
+    let mut lookup = PullRequestLookup {
+        summaries: HashMap::with_capacity(prs.len()),
+        unresolved: HashSet::new(),
+    };
     let mut first_error = None;
     for result in chunk_results {
         match result {
-            Ok(batch) => summaries.extend(batch),
+            Ok(batch) => {
+                lookup.summaries.extend(batch.summaries);
+                lookup.unresolved.extend(batch.unresolved);
+            }
             Err(error) => {
                 // propagate 401 immediately so the caller can refresh and retry.
                 if github::is_unauthorized(&error) {
@@ -177,13 +191,14 @@ fn fetch_pull_request_summaries_from(
         }
     }
 
-    if summaries.is_empty()
+    if lookup.summaries.is_empty()
+        && lookup.unresolved.is_empty()
         && let Some(error) = first_error
     {
         return Err(error);
     }
 
-    Ok(summaries)
+    Ok(lookup)
 }
 
 fn fetch_summaries_chunk(
@@ -191,7 +206,7 @@ fn fetch_summaries_chunk(
     graphql_url: &str,
     token: &str,
     chunk: &[PrKey],
-) -> Result<SummaryMap> {
+) -> Result<PullRequestLookup> {
     let query = build_summaries_graphql_query(chunk)?;
     let response: GraphQlSummariesResponse = agent
         .post(graphql_url)
@@ -204,9 +219,12 @@ fn fetch_summaries_chunk(
         .read_json()
         .context("GitHub returned an unexpected GraphQL pull request response")?;
 
-    let mut summaries = HashMap::with_capacity(chunk.len());
-    parse_summaries_graphql_response(chunk, response, &mut summaries);
-    Ok(summaries)
+    let mut lookup = PullRequestLookup {
+        summaries: HashMap::with_capacity(chunk.len()),
+        unresolved: HashSet::new(),
+    };
+    parse_summaries_graphql_response(chunk, response, &mut lookup);
+    Ok(lookup)
 }
 
 fn build_summaries_graphql_query(prs: &[(String, String, u64)]) -> Result<String> {
@@ -225,27 +243,40 @@ fn build_summaries_graphql_query(prs: &[(String, String, u64)]) -> Result<String
 fn parse_summaries_graphql_response(
     chunk: &[(String, String, u64)],
     response: GraphQlSummariesResponse,
-    out: &mut SummaryMap,
+    lookup: &mut PullRequestLookup,
 ) {
     let Some(data) = response.data else {
+        // a fatal GraphQL failure is not evidence that the PR disappeared.
         return;
     };
 
     for (index, key) in chunk.iter().enumerate() {
         let alias = format!("p{index}");
-        if let Some(Some(repo)) = data.get(&alias)
-            && let Some(pr) = &repo.pull_request
-        {
-            let trimmed = pr.title.trim();
-            let title = (!trimmed.is_empty()).then(|| trimmed.to_string());
-            out.insert(
-                key.clone(),
-                PullRequestSummary {
-                    title,
-                    state: pr.state,
-                    changed_files: pr.changed_files,
-                },
-            );
+        match data.get(&alias) {
+            // repository(owner, name) returned null: the repository was renamed,
+            // transferred, deleted, or is no longer accessible with this token.
+            Some(None) => {
+                lookup.unresolved.insert(key.clone());
+            }
+            Some(Some(repo)) => match &repo.pull_request {
+                None => {
+                    // repository resolved but the PR itself no longer exists.
+                    lookup.unresolved.insert(key.clone());
+                }
+                Some(pr) => {
+                    let trimmed = pr.title.trim();
+                    let title = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                    lookup.summaries.insert(
+                        key.clone(),
+                        PullRequestSummary {
+                            title,
+                            state: pr.state,
+                            changed_files: pr.changed_files,
+                        },
+                    );
+                }
+            },
+            None => {}
         }
     }
 }
@@ -411,6 +442,7 @@ mod tests {
             ("introbotai".to_string(), "missing-repo".to_string(), 99),
             ("introbotai".to_string(), "cluster-admin".to_string(), 416),
             ("introbotai".to_string(), "zyntra".to_string(), 14),
+            ("introbotai".to_string(), "archived".to_string(), 7),
         ];
 
         let query = build_summaries_graphql_query(&chunk).unwrap();
@@ -423,24 +455,25 @@ mod tests {
                 "p0": { "pullRequest": { "title": "Added adaptive fullscreen views", "state": "OPEN", "changedFiles": 12 } },
                 "p1": null,
                 "p2": { "pullRequest": { "title": "Show India company ranking completion", "state": "MERGED", "changedFiles": 3 } },
-                "p3": { "pullRequest": { "title": "Forward webhook data", "state": "CLOSED", "changedFiles": 1 } }
+                "p3": { "pullRequest": { "title": "Forward webhook data", "state": "CLOSED", "changedFiles": 1 } },
+                "p4": { "pullRequest": null }
             }
         }"#;
         let response: GraphQlSummariesResponse = serde_json::from_str(json).unwrap();
-        let mut out = HashMap::new();
-        parse_summaries_graphql_response(&chunk, response, &mut out);
+        let mut lookup = PullRequestLookup::default();
+        parse_summaries_graphql_response(&chunk, response, &mut lookup);
 
         assert_eq!(
-            out.get(&chunk[0]),
+            lookup.summaries.get(&chunk[0]),
             Some(&PullRequestSummary {
                 title: Some("Added adaptive fullscreen views".to_string()),
                 state: PullRequestState::Open,
                 changed_files: Some(12),
             })
         );
-        assert!(!out.contains_key(&chunk[1]));
+        assert!(!lookup.summaries.contains_key(&chunk[1]));
         assert_eq!(
-            out.get(&chunk[2]),
+            lookup.summaries.get(&chunk[2]),
             Some(&PullRequestSummary {
                 title: Some("Show India company ranking completion".to_string()),
                 state: PullRequestState::Merged,
@@ -448,13 +481,17 @@ mod tests {
             })
         );
         assert_eq!(
-            out.get(&chunk[3]),
+            lookup.summaries.get(&chunk[3]),
             Some(&PullRequestSummary {
                 title: Some("Forward webhook data".to_string()),
                 state: PullRequestState::Closed,
                 changed_files: Some(1),
             })
         );
+        // a null repository and a null pull request are both reported as gone.
+        assert!(lookup.unresolved.contains(&chunk[1]));
+        assert!(lookup.unresolved.contains(&chunk[4]));
+        assert_eq!(lookup.unresolved.len(), 2);
     }
 
     #[test]
@@ -527,12 +564,13 @@ mod tests {
         });
 
         let url = format!("http://{addr}/graphql");
-        let summaries = fetch_pull_request_summaries_from(&url, "gho_test", &prs).unwrap();
+        let lookup = fetch_pull_request_summaries_from(&url, "gho_test", &prs).unwrap();
         server.join().unwrap();
 
-        assert_eq!(summaries.len(), 45);
+        assert!(lookup.unresolved.is_empty());
+        assert_eq!(lookup.summaries.len(), 45);
         assert_eq!(
-            summaries.get(&prs[0]),
+            lookup.summaries.get(&prs[0]),
             Some(&PullRequestSummary {
                 title: Some("PR #1".to_string()),
                 state: PullRequestState::Open,
@@ -540,7 +578,7 @@ mod tests {
             })
         );
         assert_eq!(
-            summaries.get(&prs[44]),
+            lookup.summaries.get(&prs[44]),
             Some(&PullRequestSummary {
                 title: Some("PR #45".to_string()),
                 state: PullRequestState::Merged,
