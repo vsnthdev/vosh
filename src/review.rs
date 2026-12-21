@@ -466,6 +466,15 @@ struct ParsedReviewRequest {
     url: String,
 }
 
+/// longest bold label still treated as a repository display name.
+const MAX_REPO_LABEL_CHARS: usize = 48;
+/// how many non-empty lines a bold repository may sit above its PR link.
+const MAX_REPO_LABEL_DISTANCE: usize = 3;
+/// bare links are only trusted in short request-style messages; long status
+/// updates often contain a PR link somewhere in their body.
+const MAX_BARE_REVIEW_CHARS: usize = 500;
+const MAX_BARE_REVIEW_LINES: usize = 8;
+
 fn parse_pr_review_messages(text: &str, from_me: bool) -> Vec<ParsedReviewRequest> {
     // a decision message (sometimes a list of PR links followed by the approval
     // text) is a reply, not a new review request.
@@ -483,12 +492,35 @@ fn parse_pr_review_messages(text: &str, from_me: bool) -> Vec<ParsedReviewReques
         return Vec::new();
     }
 
-    let has_header = lines.iter().any(|line| is_review_header(line));
-    let bold_repo = lines.iter().find_map(|line| bold_repository(line));
     let prs = extract_github_pr_urls(text);
     if prs.is_empty() {
         return Vec::new();
     }
+
+    let has_header = lines.iter().any(|line| is_review_header(line));
+    let url_line = lines
+        .iter()
+        .position(|line| extract_github_pr_url(line).is_some());
+    let bold_repo = if has_header {
+        url_line.and_then(|url_line| {
+            lines
+                .iter()
+                .enumerate()
+                .take(url_line)
+                .find_map(|(line_index, line)| {
+                    let distance = url_line.saturating_sub(line_index);
+                    (distance <= MAX_REPO_LABEL_DISTANCE)
+                        .then(|| repository_label(line, &prs[0].1, true))
+                        .flatten()
+                })
+        })
+    } else {
+        // without the heading, the bold repository must lead the message; a
+        // section title above it means this is not a review request template.
+        lines
+            .first()
+            .and_then(|line| repository_label(line, &prs[0].1, false))
+    };
 
     // our own messages need the explicit template so casual notes such as
     // "can we close this PR: <link>" are not listed as review requests.
@@ -528,8 +560,29 @@ fn is_review_header(line: &str) -> bool {
         .eq_ignore_ascii_case(REVIEW_HEADER_TEXT)
 }
 
+/// strips WhatsApp bold spans so a heading such as `⏳ *Pending review*` does
+/// not count as review-request wording.
+fn without_bold(line: &str) -> String {
+    let mut plain = String::new();
+    let mut in_bold = false;
+    for ch in line.chars() {
+        if ch == '*' {
+            in_bold = !in_bold;
+        } else if !in_bold {
+            plain.push(ch);
+        }
+    }
+    plain
+}
+
 /// the display repository from a standalone bold line such as `*cluster-admin*`.
-fn bold_repository(line: &str) -> Option<&str> {
+/// Only short repo slugs and (for proper review templates) all-caps display
+/// names qualify; section headings, titles, and sentences are ignored.
+fn repository_label<'a>(
+    line: &'a str,
+    url_repository: &str,
+    allow_display_name: bool,
+) -> Option<&'a str> {
     let trimmed = line.trim();
     let inner = trimmed.strip_prefix('*')?.strip_suffix('*')?.trim();
     if inner.is_empty()
@@ -539,16 +592,46 @@ fn bold_repository(line: &str) -> Option<&str> {
     {
         return None;
     }
-    Some(inner)
+
+    if inner.eq_ignore_ascii_case(url_repository) {
+        return Some(inner);
+    }
+
+    if inner.chars().count() > MAX_REPO_LABEL_CHARS
+        || !inner
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_' | '.'))
+    {
+        return None;
+    }
+
+    if inner.chars().any(char::is_whitespace) {
+        // `*ACTIVITY TRACKER*` style display names only accompany the explicit
+        // heading; a headerless bold section title is not a repository.
+        let all_caps = !inner.chars().any(char::is_lowercase);
+        return (allow_display_name && all_caps).then_some(inner);
+    }
+
+    // headerless labels must look like GitHub repo slugs (lowercase).
+    (!inner.chars().any(char::is_uppercase)).then_some(inner)
 }
 
-/// review requests without the heading or a bold repository: a leading PR link,
-/// an @mention, or wording that explicitly asks for a PR review.
+/// review requests without the heading or a bold repository: a short message
+/// with a leading PR link, an @mention, or plain wording asking for a PR review.
 fn looks_like_bare_review_request(lines: &[&str], text: &str) -> bool {
+    if text.chars().count() > MAX_BARE_REVIEW_CHARS || lines.len() > MAX_BARE_REVIEW_LINES {
+        return false;
+    }
+
     let starts_with_link = lines
         .first()
         .is_some_and(|line| extract_github_pr_url(line).is_some());
-    starts_with_link || has_mention(text) || asks_for_review(text)
+    let asks_for_review = lines
+        .iter()
+        .take(3)
+        .map(|line| without_bold(line))
+        .any(|line| asks_for_review(&line));
+    starts_with_link || has_mention(text) || asks_for_review
 }
 
 fn has_mention(text: &str) -> bool {
@@ -875,6 +958,67 @@ mod tests {
             );
             assert_eq!(parsed.number, 416);
         }
+    }
+
+    #[test]
+    fn rejects_long_status_updates_and_section_headings_with_pr_links() {
+        // a project status update can contain a PR link without being a review
+        // request; its bold title must not become the repository either.
+        let update = "*CLOUDINARY → CLOUDFLARE R2 MIGRATION: UPDATE*
+
+✅ *Completed*
+1. Cloudflare R2 setup is live: media.introbot.ai (public media), badges.introbot.ai and a private bucket for broadcast datasets
+2. All 13,726 Cloudinary files are copied to R2 (0 failed, ~5.2 GB saved by compression)
+3. All new uploads now go to R2 (blitz, tars, plastivision, socialai, cluster-admin, scan, exhibitor-portal, whatsapp widget)
+4. Database: 12,524 rows / 18,876 Cloudinary links across 17 live columns now point to media.introbot.ai (logos, banners, email and broadcast templates, forms, badges, registration uploads). Revert files are kept
+5. Hardcoded Cloudinary links replaced in exhibitor-portal, api-exhibitors, blitz, cluster-admin and api-gbb, all deployed
+6. Final DB scan: Cloudinary links now remain only in history tables (sent emails, audit logs), and those keep working while the Cloudinary account is on the free plan
+
+⏳ *Pending review*
+broadcast-plan-page: Added target audience and dataset upload to broadcast plans
+https://github.com/introbotai/broadcast-plan-page/pull/3
+
+🔐 *Need access (MFA)*
+The new puchka and tars images (R2 changes) are built and ready to deploy:
+• puchka:f790962
+• tars:d897640
+To push them to the DigitalOcean registry (introbot-containers), I need registry write access, which needs MFA approval on the DO account. Please share a write token or approve the MFA so I can push and roll them out.
+
+📅 *Next*
+Watch Cloudinary usage for 14 days, then move it to the free plan (not closing the account, so old emails keep showing images).";
+        assert!(
+            parse_pr_review_messages(update, false).is_empty(),
+            "a long status update must not become a review request"
+        );
+
+        // a short section heading directly above a PR link is still not a repo.
+        let short_status = "⏳ *Pending review*
+
+broadcast-plan-page: Added target audience and dataset upload to broadcast plans
+
+https://github.com/introbotai/broadcast-plan-page/pull/3";
+        assert!(parse_pr_review_messages(short_status, false).is_empty());
+
+        let all_caps_heading = "*PENDING REVIEW*
+
+broadcast-plan-page: Added target audience and dataset upload to broadcast plans
+
+https://github.com/introbotai/broadcast-plan-page/pull/3";
+        assert!(parse_pr_review_messages(all_caps_heading, false).is_empty());
+
+        // a bold title on its own is not a repository either.
+        let title_only =
+            "*Added adaptive views*\n\nhttps://github.com/introbotai/surveys-page/pull/12";
+        assert!(parse_pr_review_messages(title_only, false).is_empty());
+
+        // a status title followed by a valid repo name is still not the
+        // headerless review template (where the repo leads the message).
+        let titled_status = "*MIGRATION UPDATE*
+
+*cluster-admin*
+
+https://github.com/introbotai/cluster-admin/pull/480";
+        assert!(parse_pr_review_messages(titled_status, false).is_empty());
     }
 
     #[test]
