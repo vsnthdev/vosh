@@ -292,7 +292,7 @@ mod tests {
 
         let update = ContactUpdate::builder()
             .jid("919381882252@s.whatsapp.net".parse().unwrap())
-            .timestamp(whatsapp_rust::chrono::Utc::now())
+            .timestamp(whatsapp_rust::Timestamp::UNIX_EPOCH)
             .action(Box::new(action))
             .from_full_sync(true)
             .build();

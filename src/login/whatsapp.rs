@@ -6,14 +6,21 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, mpsc as std_mpsc};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
+use whatsapp_rust::async_trait;
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::transport::{
+    BoxedStream, StreamDialer, TokioTransportError, TokioWebSocketTransportFactory,
+};
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore::store::traits::DeviceStore;
 use whatsapp_rust::wacore::types::events::{ConnectFailureReason, LazyHistorySync, ServerAck};
@@ -37,11 +44,18 @@ pub const TARGET_TECH_GROUP: &str = "INT:%20Introbot%20Tech%20Team";
 
 const APP_DIR_NAME: &str = "vosh";
 const DB_FILE_NAME: &str = "whatsapp.db";
-const EXISTING_SESSION_TIMEOUT: Duration = Duration::from_secs(20);
+const EXISTING_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+const FIRST_QR_TIMEOUT: Duration = Duration::from_secs(45);
 const SEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 const SESSION_READY_TIMEOUT: Duration = Duration::from_secs(10);
-const ON_DEMAND_HISTORY_WAIT: Duration = Duration::from_secs(4);
+const ON_DEMAND_HISTORY_WAIT: Duration = Duration::from_secs(8);
+const ON_DEMAND_HISTORY_SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const ON_DEMAND_HISTORY_BATCH: i32 = 100;
+/// a gap longer than this between two stored messages is treated as missing
+/// history and backfilled from the primary phone.
+const HISTORY_GAP_THRESHOLD: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+const HISTORY_GAP_BUDGET: Duration = Duration::from_secs(60);
+const MAX_HISTORY_GAP_PAGES: usize = 20;
 const SEND_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTACT_SYNC_TIMEOUT: Duration = Duration::from_secs(12);
 const USER_INFO_TIMEOUT: Duration = Duration::from_secs(8);
@@ -332,6 +346,7 @@ async fn group_session_worker(
     let hs_target_name = target_group_name.clone();
     let bot = match Bot::builder()
         .with_backend(store)
+        .with_transport_factory(transport_factory())
         .with_event_handler(ContactCacheHandler::new(Arc::clone(&contacts_cache)))
         .with_event_handler(MessageCacheHandler::new(
             Arc::clone(&message_store),
@@ -658,7 +673,7 @@ async fn send_group_messages_with_mentions(
                         ));
                     }
                     if let Some(ts) = ack.timestamp {
-                        confirmed_ts = ts.timestamp();
+                        confirmed_ts = ts.as_secs();
                     }
                     return Ok(());
                 }
@@ -1091,7 +1106,7 @@ pub fn build_reply_message(
     let mut context = wa::ContextInfo::default();
     context.stanza_id = Some(target_message_id.to_string());
     context.participant = participant_jid;
-    context.quoted_message = whatsapp_rust::buffa::MessageField::from_box(
+    context.quoted_message = whatsapp_rust::waproto::protobuf::MessageField::from_box(
         wa::Message::text(target_text).prepare_for_quote(),
     );
     wa::Message::text_with_context(reply_text, context)
@@ -1269,6 +1284,7 @@ async fn review_session_worker(
 
     let bot = match Bot::builder()
         .with_backend(store)
+        .with_transport_factory(transport_factory())
         .with_event_handler(ContactCacheHandler::new(Arc::clone(&contacts_cache)))
         .with_event_handler(MessageCacheHandler::new(
             Arc::clone(&message_store),
@@ -1421,14 +1437,16 @@ async fn review_session_worker(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(group_jid_str.clone());
 
-    // pull one on-demand history batch from the primary phone if we have an
-    // anchor message so older PR posts & replies are loaded automatically.
-    let _ = pull_older_history_batch(
+    // fill any recent gap in the local history from the primary phone so PR
+    // posts & replies that were missed while relinking are loaded automatically.
+    let mut attempted_history_gap: Option<(String, String)> = None;
+    let _ = pull_recent_history_gap(
         &client,
         &group_jid,
         &group_jid_str,
         &message_store,
         &mut on_demand_rx,
+        &mut attempted_history_gap,
     )
     .await;
 
@@ -1470,12 +1488,13 @@ async fn review_session_worker(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(ReviewCommand::Refresh { reply_tx }) => {
-                        let result = pull_older_history_batch(
+                        let result = pull_recent_history_gap(
                             &client,
                             &group_jid,
                             &group_jid_str,
                             &message_store,
                             &mut on_demand_rx,
+                            &mut attempted_history_gap,
                         )
                         .await;
                         save_contacts_best_effort(&contacts_cache, &contacts_path);
@@ -1527,56 +1546,110 @@ async fn review_session_worker(
     shutdown_bot(handle, handle_completed, store_release).await;
 }
 
-async fn pull_older_history_batch(
+/// backfills the newest large gap in the stored group history (for example a
+/// stretch lost when a session was re-linked) by paging backwards from the
+/// first message after the gap. Normal runs have no such gap and skip this.
+async fn pull_recent_history_gap(
     client: &Arc<Client>,
     group_jid: &Jid,
     group_jid_str: &str,
     message_store: &Arc<StdMutex<MessageStore>>,
     on_demand_rx: &mut mpsc::UnboundedReceiver<Option<String>>,
+    attempted_gap: &mut Option<(String, String)>,
 ) -> Result<usize> {
-    let (before_count, oldest) = {
+    let Some((older, mut anchor)) = ({
         let store = message_store
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let count = store.messages_for_chat(group_jid_str).len();
-        let oldest = store.oldest_for_chat(group_jid_str);
-        (count, oldest)
-    };
-
-    let Some(anchor) = oldest else {
+        store.recent_gap(group_jid_str, HISTORY_GAP_THRESHOLD.as_secs() as i64)
+    }) else {
         return Ok(0);
     };
 
-    // drain any stale on-demand notifications before issuing a fresh request.
-    while on_demand_rx.try_recv().is_ok() {}
+    // a gap the phone could not fill is not retried on every manual refresh.
+    let gap_key = (older.id.clone(), anchor.id.clone());
+    if attempted_gap.as_ref() == Some(&gap_key) {
+        return Ok(0);
+    }
+    *attempted_gap = Some(gap_key);
 
-    let request_id = client
-        .fetch_message_history(
-            group_jid,
-            &anchor.id,
-            anchor.from_me,
-            anchor.timestamp_secs.saturating_mul(1000),
-            ON_DEMAND_HISTORY_BATCH,
+    let deadline = tokio::time::Instant::now() + HISTORY_GAP_BUDGET;
+    let mut total_added = 0;
+    for _ in 0..MAX_HISTORY_GAP_PAGES {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        let before_ids: std::collections::HashSet<String> = {
+            let store = message_store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            store
+                .messages_for_chat(group_jid_str)
+                .into_iter()
+                .map(|message| message.id)
+                .collect()
+        };
+
+        // drain any stale on-demand notifications before issuing a fresh request.
+        while on_demand_rx.try_recv().is_ok() {}
+
+        let send_deadline =
+            (tokio::time::Instant::now() + ON_DEMAND_HISTORY_SEND_TIMEOUT).min(deadline);
+        let request_id = tokio::time::timeout_at(
+            send_deadline,
+            client.fetch_message_history(
+                group_jid,
+                &anchor.id,
+                anchor.from_me,
+                anchor.timestamp_secs.saturating_mul(1000),
+                ON_DEMAND_HISTORY_BATCH,
+            ),
         )
         .await
+        .context("timed out requesting older messages from your phone")?
         .context("failed to request older messages from your phone")?;
 
-    let _ = tokio::time::timeout(ON_DEMAND_HISTORY_WAIT, async {
-        while let Some(session_id) = on_demand_rx.recv().await {
-            if session_id.as_deref().is_none() || session_id.as_deref() == Some(request_id.as_str())
-            {
-                break;
+        let wait_deadline = (tokio::time::Instant::now() + ON_DEMAND_HISTORY_WAIT).min(deadline);
+        let _ = tokio::time::timeout_at(wait_deadline, async {
+            while let Some(session_id) = on_demand_rx.recv().await {
+                if session_id.as_deref().is_none()
+                    || session_id.as_deref() == Some(request_id.as_str())
+                {
+                    break;
+                }
             }
-        }
-    })
-    .await;
+        })
+        .await;
 
-    let after_count = message_store
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .messages_for_chat(group_jid_str)
-        .len();
-    Ok(after_count.saturating_sub(before_count))
+        let added: Vec<StoredGroupMessage> = {
+            let store = message_store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            store
+                .messages_for_chat(group_jid_str)
+                .into_iter()
+                .filter(|message| !before_ids.contains(&message.id))
+                .collect()
+        };
+        if added.is_empty() {
+            break;
+        }
+        total_added += added.len();
+
+        let Some(oldest_added) = added.into_iter().min_by(|a, b| {
+            a.timestamp_secs
+                .cmp(&b.timestamp_secs)
+                .then_with(|| a.id.cmp(&b.id))
+        }) else {
+            break;
+        };
+        if oldest_added.timestamp_secs <= older.timestamp_secs {
+            break;
+        }
+        anchor = oldest_added;
+    }
+
+    Ok(total_added)
 }
 
 async fn send_group_quoted_reply(
@@ -1670,7 +1743,7 @@ async fn send_single_quoted_reply(
                     ));
                 }
                 if let Some(ts) = ack.timestamp {
-                    confirmed_ts = ts.timestamp();
+                    confirmed_ts = ts.as_secs();
                 }
                 return Ok(());
             }
@@ -1702,6 +1775,44 @@ async fn send_single_quoted_reply(
     Ok(())
 }
 
+/// racy dialer that connects to every resolved address concurrently and takes
+/// the first success. Some networks blackhole WhatsApp's IPv6 addresses, which
+/// otherwise makes the default sequential dialer stall until the transport
+/// timeout and never reach the pairing handshake.
+struct AnyAddressDialer;
+
+#[async_trait]
+impl StreamDialer for AnyAddressDialer {
+    async fn dial(&self, host: &str, port: u16) -> Result<BoxedStream, TokioTransportError> {
+        let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(TokioTransportError::Io)?
+            .collect();
+        if addresses.is_empty() {
+            return Err(TokioTransportError::CannotResolveHost);
+        }
+
+        let mut connections = tokio::task::JoinSet::new();
+        for address in addresses {
+            connections.spawn(async move { TcpStream::connect(address).await });
+        }
+        while let Some(result) = connections.join_next().await {
+            if let Ok(Ok(stream)) = result {
+                connections.abort_all();
+                return Ok(Box::new(stream));
+            }
+        }
+        Err(TokioTransportError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "could not connect to any resolved WhatsApp address",
+        )))
+    }
+}
+
+fn transport_factory() -> TokioWebSocketTransportFactory {
+    TokioWebSocketTransportFactory::new().with_dialer(AnyAddressDialer)
+}
+
 /// returns the persistent SQLite database path used to store the WhatsApp session.
 pub fn db_path() -> Result<PathBuf> {
     let base = dirs::data_local_dir()
@@ -1714,17 +1825,49 @@ async fn run_async() -> Result<()> {
     let path = db_path()?;
     ensure_storage_dir(&path)?;
 
-    let store = open_store(&path).await?;
-    let store = if has_stored_session(&store).await? {
-        match verify_existing_session(store, &path).await? {
+    // a corrupt or unreadable local store must not block a fresh login.
+    let store = match open_store(&path).await {
+        Ok(store) => store,
+        Err(error) => {
+            cliclack::log::warning(format!(
+                "could not open the stored WhatsApp session ({error:#}), starting a fresh login"
+            ))?;
+            reset_stored_session(&path)?;
+            open_store(&path).await?
+        }
+    };
+
+    let has_session = match has_stored_session(&store).await {
+        Ok(has_session) => has_session,
+        Err(error) => {
+            drop(store);
+            cliclack::log::warning(format!(
+                "could not inspect the stored WhatsApp session ({error:#}), starting a fresh login"
+            ))?;
+            reset_stored_session(&path)?;
+            return login_with_qr(open_store(&path).await?, &path).await;
+        }
+    };
+
+    let store = if has_session {
+        match verify_existing_session(store, &path).await {
             SessionCheck::Authenticated(account) => {
                 println!("you're already authenticated with WhatsApp as {account}");
                 return Ok(());
             }
+            SessionCheck::Cancelled => bail!("WhatsApp login cancelled"),
             SessionCheck::Expired => {
-                remove_db_files(&path)?;
-                contacts::remove_contacts_file(&path);
-                remove_messages_file(&path);
+                reset_stored_session(&path)?;
+                open_store(&path).await?
+            }
+            SessionCheck::Unavailable(reason) => {
+                // a timeout, connection drop, or server failure must not trap the
+                // user on a broken stored session: clear it and fall back to a
+                // fresh QR login instead of exiting with an error.
+                cliclack::log::warning(format!(
+                    "could not verify your WhatsApp session ({reason}), starting a fresh login"
+                ))?;
+                reset_stored_session(&path)?;
                 open_store(&path).await?
             }
         }
@@ -1733,6 +1876,15 @@ async fn run_async() -> Result<()> {
     };
 
     login_with_qr(store, &path).await
+}
+
+/// removes the stored WhatsApp session and its local caches so a fresh QR login
+/// can pair a new device without inheriting broken state.
+fn reset_stored_session(db_path: &Path) -> Result<()> {
+    remove_db_files(db_path)?;
+    contacts::remove_contacts_file(db_path);
+    remove_messages_file(db_path);
+    Ok(())
 }
 
 async fn open_store(path: &Path) -> Result<SqliteStore> {
@@ -1758,21 +1910,26 @@ async fn has_stored_session(store: &SqliteStore) -> Result<bool> {
 enum SessionCheck {
     Authenticated(String),
     Expired,
+    /// the stored session could not be verified (timeout, connection drop,
+    /// corrupt state, ...): fall back to a fresh QR login rather than aborting.
+    Unavailable(String),
+    Cancelled,
 }
 
-async fn verify_existing_session(store: SqliteStore, db_path: &Path) -> Result<SessionCheck> {
+async fn verify_existing_session(store: SqliteStore, db_path: &Path) -> SessionCheck {
     let spinner = cliclack::spinner();
     spinner.start("checking your WhatsApp session");
 
     let contacts_path = contacts_path_for(db_path);
     let contacts_cache = Arc::new(StdMutex::new(ContactCache::load(&contacts_path)));
 
-    let (result_tx, result_rx) = oneshot::channel::<Result<SessionCheck>>();
+    let (result_tx, result_rx) = oneshot::channel::<SessionCheck>();
     let result_tx = Arc::new(tokio::sync::Mutex::new(Some(result_tx)));
 
     let tx_for_events = Arc::clone(&result_tx);
-    let bot = Bot::builder()
+    let bot = match Bot::builder()
         .with_backend(store)
+        .with_transport_factory(transport_factory())
         .skip_history_sync()
         .with_event_handler(ContactCacheHandler::new(Arc::clone(&contacts_cache)))
         .on_event_for(
@@ -1788,27 +1945,27 @@ async fn verify_existing_session(store: SqliteStore, db_path: &Path) -> Result<S
                     let outcome = match &*event {
                         Event::Connected(_) => {
                             let account = format_account(client.pn().as_ref(), &client.push_name());
-                            Some(Ok(SessionCheck::Authenticated(account)))
+                            Some(SessionCheck::Authenticated(account))
                         }
                         Event::PairingQrCode(_) | Event::LoggedOut(_) => {
-                            Some(Ok(SessionCheck::Expired))
+                            Some(SessionCheck::Expired)
                         }
-                        Event::ConnectFailure(failure) => match failure.reason {
+                        Event::ConnectFailure(failure) => Some(match failure.reason {
                             ConnectFailureReason::LoggedOut
                             | ConnectFailureReason::UnknownLogout
                             | ConnectFailureReason::ClientUnknown
-                            | ConnectFailureReason::NotFound => Some(Ok(SessionCheck::Expired)),
+                            | ConnectFailureReason::NotFound => SessionCheck::Expired,
                             other => {
                                 let detail = failure
                                     .message
                                     .as_deref()
                                     .map(|m| format!("{other:?}: {m}"))
                                     .unwrap_or_else(|| format!("{other:?}"));
-                                Some(Err(anyhow::anyhow!(
+                                SessionCheck::Unavailable(format!(
                                     "failed to verify WhatsApp session ({detail})"
-                                )))
+                                ))
                             }
-                        },
+                        }),
                         _ => None,
                     };
 
@@ -1822,7 +1979,15 @@ async fn verify_existing_session(store: SqliteStore, db_path: &Path) -> Result<S
         )
         .build()
         .await
-        .context("failed to initialize WhatsApp client")?;
+    {
+        Ok(bot) => bot,
+        Err(error) => {
+            spinner.error("failed to verify your WhatsApp session");
+            return SessionCheck::Unavailable(format!(
+                "failed to initialize WhatsApp client: {error:#}"
+            ));
+        }
+    };
 
     let store_release = bot.client().store_release();
     let mut handle = bot.spawn();
@@ -1832,16 +1997,22 @@ async fn verify_existing_session(store: SqliteStore, db_path: &Path) -> Result<S
         res = tokio::time::timeout(EXISTING_SESSION_TIMEOUT, result_rx) => {
             match res {
                 Ok(Ok(outcome)) => outcome,
-                Ok(Err(_)) => Err(anyhow::anyhow!("WhatsApp session check ended unexpectedly")),
-                Err(_) => Err(anyhow::anyhow!("timed out verifying your WhatsApp session")),
+                Ok(Err(_)) => SessionCheck::Unavailable(
+                    "WhatsApp session check ended unexpectedly".to_string(),
+                ),
+                Err(_) => SessionCheck::Unavailable(
+                    "timed out verifying your WhatsApp session".to_string(),
+                ),
             }
         }
         _ = &mut handle => {
             handle_completed = true;
-            Err(anyhow::anyhow!("WhatsApp connection closed while checking your session"))
+            SessionCheck::Unavailable(
+                "WhatsApp connection closed while checking your session".to_string(),
+            )
         }
         _ = tokio::signal::ctrl_c() => {
-            Err(anyhow::anyhow!("WhatsApp login cancelled"))
+            SessionCheck::Cancelled
         }
     };
 
@@ -1849,14 +2020,17 @@ async fn verify_existing_session(store: SqliteStore, db_path: &Path) -> Result<S
     shutdown_bot(handle, handle_completed, store_release).await;
 
     match &check_result {
-        Ok(SessionCheck::Authenticated(_)) => {
+        SessionCheck::Authenticated(_) => {
             spinner.stop("verified your WhatsApp session");
         }
-        Ok(SessionCheck::Expired) => {
+        SessionCheck::Expired => {
             spinner.stop("stored WhatsApp session expired, starting a new login");
         }
-        Err(_) => {
+        SessionCheck::Unavailable(_) => {
             spinner.error("failed to verify your WhatsApp session");
+        }
+        SessionCheck::Cancelled => {
+            spinner.stop("WhatsApp login cancelled");
         }
     }
 
@@ -1884,8 +2058,11 @@ async fn login_with_qr(store: SqliteStore, db_path: &Path) -> Result<()> {
     let tx_for_events = Arc::clone(&outcome_tx);
     let hs_contacts = Arc::clone(&contacts_cache);
     let hs_messages = Arc::clone(&message_store);
+    let qr_seen = Arc::new(AtomicBool::new(false));
+    let qr_seen_for_events = Arc::clone(&qr_seen);
     let bot = Bot::builder()
         .with_backend(store)
+        .with_transport_factory(transport_factory())
         .with_event_handler(ContactCacheHandler::new(Arc::clone(&contacts_cache)))
         .with_event_handler(MessageCacheHandler::new(
             Arc::clone(&message_store),
@@ -1913,9 +2090,11 @@ async fn login_with_qr(store: SqliteStore, db_path: &Path) -> Result<()> {
                 let publisher = publisher.clone();
                 let hs_contacts = Arc::clone(&hs_contacts);
                 let hs_messages = Arc::clone(&hs_messages);
+                let qr_seen_for_events = Arc::clone(&qr_seen_for_events);
                 async move {
                     match &*event {
                         Event::PairingQrCode(qr) => {
+                            qr_seen_for_events.store(true, Ordering::SeqCst);
                             if let Err(error) = publisher
                                 .publish_qr(&qr.code, qr.timeout.as_secs().max(1))
                                 .await
@@ -2009,6 +2188,9 @@ async fn login_with_qr(store: SqliteStore, db_path: &Path) -> Result<()> {
 
     println!("Waiting for WhatsApp to confirm authentication...");
 
+    let first_qr_deadline = tokio::time::sleep(FIRST_QR_TIMEOUT);
+    tokio::pin!(first_qr_deadline);
+
     let final_result = tokio::select! {
         outcome = outcome_rx => {
             match outcome {
@@ -2038,6 +2220,15 @@ async fn login_with_qr(store: SqliteStore, db_path: &Path) -> Result<()> {
             Err(anyhow::anyhow!(
                 "WhatsApp login cancelled (browser page was closed)"
             ))
+        }
+        _ = &mut first_qr_deadline, if !qr_seen.load(Ordering::SeqCst) => {
+            // prevent an endless browser loader when WhatsApp never issues a
+            // pairing QR (connect failures are retried silently by the client).
+            let message =
+                "timed out waiting for WhatsApp to issue a login QR code, please check your network and run `vosh login whatsapp` again"
+                    .to_string();
+            qr_server.publish_error(message.clone()).await;
+            Err(anyhow::anyhow!(message))
         }
         _ = &mut handle => {
             handle_completed = true;
@@ -2298,7 +2489,7 @@ mod tests {
         cache.apply_contact_update(
             &whatsapp_rust::wacore::types::events::ContactUpdate::builder()
                 .jid("919921318237@s.whatsapp.net".parse().unwrap())
-                .timestamp(whatsapp_rust::chrono::Utc::now())
+                .timestamp(whatsapp_rust::Timestamp::UNIX_EPOCH)
                 .action(Box::new(mayur_action))
                 .from_full_sync(true)
                 .build(),
@@ -2309,7 +2500,7 @@ mod tests {
         cache.apply_contact_update(
             &whatsapp_rust::wacore::types::events::ContactUpdate::builder()
                 .jid("911234567890@s.whatsapp.net".parse().unwrap())
-                .timestamp(whatsapp_rust::chrono::Utc::now())
+                .timestamp(whatsapp_rust::Timestamp::UNIX_EPOCH)
                 .action(Box::new(alice_action))
                 .from_full_sync(true)
                 .build(),
@@ -2343,6 +2534,28 @@ mod tests {
 
         assert_eq!(members[2].display_name, "Alice");
         assert!(!members[2].default_selected);
+    }
+
+    #[test]
+    fn reset_stored_session_removes_session_contacts_and_messages() {
+        let dir = std::env::temp_dir().join(format!("vosh-reset-{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("whatsapp.db");
+        fs::write(&db, b"db").unwrap();
+        fs::write(dir.join("whatsapp.db-wal"), b"wal").unwrap();
+        fs::write(dir.join("whatsapp.db-shm"), b"shm").unwrap();
+        fs::write(dir.join("contacts.json"), b"{}").unwrap();
+        fs::write(dir.join("group_messages.json"), b"{}").unwrap();
+
+        reset_stored_session(&db).unwrap();
+
+        assert!(!db.exists());
+        assert!(!dir.join("whatsapp.db-wal").exists());
+        assert!(!dir.join("whatsapp.db-shm").exists());
+        assert!(!dir.join("contacts.json").exists());
+        assert!(!dir.join("group_messages.json").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

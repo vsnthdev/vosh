@@ -22,7 +22,7 @@ use crate::pulls::{self, PullRequestLookup, PullRequestState, PullRequestSummary
 
 mod tui;
 
-const REVIEW_HEADER: &str = "*REQUEST FOR PR REVIEW*";
+const REVIEW_HEADER_TEXT: &str = "REQUEST FOR PR REVIEW";
 const PR_CACHE_FILE: &str = "pr_titles.json";
 pub const APPROVED_REPLY: &str = "Cleared for merging ✅";
 pub const CHANGES_REQUESTED_REPLY: &str =
@@ -466,7 +466,13 @@ struct ParsedReviewRequest {
     url: String,
 }
 
-fn parse_pr_review_message(text: &str) -> Option<ParsedReviewRequest> {
+fn parse_pr_review_messages(text: &str, from_me: bool) -> Vec<ParsedReviewRequest> {
+    // a decision message (sometimes a list of PR links followed by the approval
+    // text) is a reply, not a new review request.
+    if text.contains(APPROVED_REPLY) || text.contains(CHANGES_REQUESTED_REPLY) {
+        return Vec::new();
+    }
+
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
@@ -474,52 +480,101 @@ fn parse_pr_review_message(text: &str) -> Option<ParsedReviewRequest> {
         .collect();
 
     if lines.is_empty() {
-        return None;
+        return Vec::new();
     }
 
-    let has_header = lines.contains(&REVIEW_HEADER);
+    let has_header = lines.iter().any(|line| is_review_header(line));
+    let bold_repo = lines.iter().find_map(|line| bold_repository(line));
+    let prs = extract_github_pr_urls(text);
+    if prs.is_empty() {
+        return Vec::new();
+    }
 
-    let mut bold_repo: Option<&str> = None;
-    let mut pr_parts: Option<(String, String, u64)> = None;
+    // our own messages need the explicit template so casual notes such as
+    // "can we close this PR: <link>" are not listed as review requests.
+    if from_me && !has_header && bold_repo.is_none() {
+        return Vec::new();
+    }
 
-    // scan every line independently so neither the mention line nor the header
-    // placement is required: a review request is recognized by the header or a
-    // bold repository line next to a GitHub pull request URL.
-    for &line in &lines {
-        if pr_parts.is_none()
-            && let Some(parsed) = extract_github_pr_url(line)
-        {
-            pr_parts = Some(parsed);
-        }
-        if bold_repo.is_none()
-            && let Some(stripped) = line.strip_prefix('*').and_then(|s| s.strip_suffix('*'))
-        {
-            let trimmed = stripped.trim();
-            if !trimmed.is_empty() && !trimmed.contains('*') && trimmed != "REQUEST FOR PR REVIEW" {
-                bold_repo = Some(trimmed);
+    // teammates often skip the header and repository entirely and just drop the
+    // PR link, usually with an @mention or a one-line summary. Accept those
+    // direct links while still ignoring unrelated chatter that merely mentions
+    // a pull request URL in passing.
+    if !has_header && bold_repo.is_none() && !looks_like_bare_review_request(&lines, text) {
+        return Vec::new();
+    }
+
+    let repository = bold_repo.map(str::to_string);
+    prs.into_iter()
+        .map(|(owner, url_repository, number)| {
+            let url = format!("https://github.com/{owner}/{url_repository}/pull/{number}");
+            ParsedReviewRequest {
+                owner,
+                repository: repository.clone().unwrap_or_else(|| url_repository.clone()),
+                url_repository,
+                number,
+                url,
             }
-        }
-    }
+        })
+        .collect()
+}
 
-    // require the explicit header or a bold repository line so random PR links
-    // dropped into the group are not mistaken for review requests.
-    if !has_header && bold_repo.is_none() {
+/// true when a line is the "Request for PR review" heading, regardless of
+/// casing, bold markers, or whether the sender used WhatsApp formatting.
+fn is_review_header(line: &str) -> bool {
+    line.trim()
+        .trim_matches('*')
+        .trim()
+        .eq_ignore_ascii_case(REVIEW_HEADER_TEXT)
+}
+
+/// the display repository from a standalone bold line such as `*cluster-admin*`.
+fn bold_repository(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix('*')?.strip_suffix('*')?.trim();
+    if inner.is_empty()
+        || inner.contains('*')
+        || is_review_header(inner)
+        || extract_github_pr_url(inner).is_some()
+    {
         return None;
     }
+    Some(inner)
+}
 
-    let (owner, url_repository, number) = pr_parts?;
-    let repository = bold_repo
-        .map(str::to_string)
-        .unwrap_or_else(|| url_repository.clone());
-    let url = format!("https://github.com/{owner}/{url_repository}/pull/{number}");
+/// review requests without the heading or a bold repository: a leading PR link,
+/// an @mention, or wording that explicitly asks for a PR review.
+fn looks_like_bare_review_request(lines: &[&str], text: &str) -> bool {
+    let starts_with_link = lines
+        .first()
+        .is_some_and(|line| extract_github_pr_url(line).is_some());
+    starts_with_link || has_mention(text) || asks_for_review(text)
+}
 
-    Some(ParsedReviewRequest {
-        owner,
-        repository,
-        url_repository,
-        number,
-        url,
+fn has_mention(text: &str) -> bool {
+    text.match_indices('@').any(|(index, _)| {
+        text[index + 1..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit())
     })
+}
+
+fn asks_for_review(text: &str) -> bool {
+    text.split(|ch: char| !ch.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("pr") || word.eq_ignore_ascii_case("review"))
+}
+
+fn extract_github_pr_urls(text: &str) -> Vec<(String, String, u64)> {
+    let mut prs = Vec::new();
+    for token in text.split_whitespace() {
+        if let Some(parsed) = extract_github_pr_url(token)
+            && !prs.contains(&parsed)
+        {
+            prs.push(parsed);
+        }
+    }
+    prs
 }
 
 fn extract_github_pr_url(line: &str) -> Option<(String, String, u64)> {
@@ -544,6 +599,7 @@ fn extract_github_pr_url(line: &str) -> Option<(String, String, u64)> {
     None
 }
 
+#[derive(Clone, Copy)]
 enum DecisionKind {
     Approved,
     ChangesRequested,
@@ -570,19 +626,13 @@ pub fn collect_review_posts(
 
     let mut posts: Vec<ReviewPost> = Vec::new();
     let mut index_by_key: HashMap<PrKey, usize> = HashMap::new();
-    let mut key_by_message_id: HashMap<String, PrKey> = HashMap::new();
+    let mut keys_by_message_id: HashMap<String, Vec<PrKey>> = HashMap::new();
 
     for msg in &ordered {
-        let Some(parsed) = parse_pr_review_message(&msg.text) else {
+        let parsed_requests = parse_pr_review_messages(&msg.text, msg.from_me);
+        if parsed_requests.is_empty() {
             continue;
-        };
-
-        let key = (
-            parsed.owner.clone(),
-            parsed.url_repository.clone(),
-            parsed.number,
-        );
-        key_by_message_id.insert(msg.id.clone(), key.clone());
+        }
 
         let target = ReplyTarget {
             message_id: msg.id.clone(),
@@ -591,44 +641,56 @@ pub fn collect_review_posts(
             text: msg.text.clone(),
         };
 
-        if let Some(&idx) = index_by_key.get(&key) {
-            // duplicate review request for a PR already posted in the group:
-            // keep a single TUI row but remember every message to reply to.
-            let post = &mut posts[idx];
-            post.targets.push(target);
-            if msg.timestamp_secs >= post.timestamp_secs {
-                post.message_id = msg.id.clone();
-                post.raw_text = msg.text.clone();
-                post.sender_jid = msg.sender_jid.clone();
-                post.from_me = msg.from_me;
-                post.sender = senders.resolve(msg);
-                post.timestamp_secs = msg.timestamp_secs;
-                post.repository = parsed.repository;
-                post.url = parsed.url;
+        for parsed in parsed_requests {
+            let key = (
+                parsed.owner.clone(),
+                parsed.url_repository.clone(),
+                parsed.number,
+            );
+            let keys = keys_by_message_id.entry(msg.id.clone()).or_default();
+            if !keys.contains(&key) {
+                keys.push(key.clone());
             }
-        } else {
-            let idx = posts.len();
-            index_by_key.insert(key, idx);
-            posts.push(ReviewPost {
-                message_id: msg.id.clone(),
-                raw_text: msg.text.clone(),
-                sender_jid: msg.sender_jid.clone(),
-                from_me: msg.from_me,
-                targets: vec![target],
-                changed_files: None,
-                owner: parsed.owner,
-                repository: parsed.repository,
-                url_repository: parsed.url_repository,
-                number: parsed.number,
-                url: parsed.url,
-                title: None,
-                sender: senders.resolve(msg),
-                timestamp_secs: msg.timestamp_secs,
-                status: ReviewStatus::ToBeReviewed,
-                has_approved_reply: false,
-                has_changes_requested_reply: false,
-                decision_by: None,
-            });
+
+            if let Some(&idx) = index_by_key.get(&key) {
+                // duplicate review request for a PR already posted in the group:
+                // keep a single TUI row but remember every message to reply to.
+                let post = &mut posts[idx];
+                post.targets.push(target.clone());
+                if msg.timestamp_secs >= post.timestamp_secs {
+                    post.message_id = msg.id.clone();
+                    post.raw_text = msg.text.clone();
+                    post.sender_jid = msg.sender_jid.clone();
+                    post.from_me = msg.from_me;
+                    post.sender = senders.resolve(msg);
+                    post.timestamp_secs = msg.timestamp_secs;
+                    post.repository = parsed.repository;
+                    post.url = parsed.url;
+                }
+            } else {
+                let idx = posts.len();
+                index_by_key.insert(key, idx);
+                posts.push(ReviewPost {
+                    message_id: msg.id.clone(),
+                    raw_text: msg.text.clone(),
+                    sender_jid: msg.sender_jid.clone(),
+                    from_me: msg.from_me,
+                    targets: vec![target.clone()],
+                    changed_files: None,
+                    owner: parsed.owner,
+                    repository: parsed.repository,
+                    url_repository: parsed.url_repository,
+                    number: parsed.number,
+                    url: parsed.url,
+                    title: None,
+                    sender: senders.resolve(msg),
+                    timestamp_secs: msg.timestamp_secs,
+                    status: ReviewStatus::ToBeReviewed,
+                    has_approved_reply: false,
+                    has_changes_requested_reply: false,
+                    decision_by: None,
+                });
+            }
         }
     }
 
@@ -637,42 +699,50 @@ pub fn collect_review_posts(
             continue;
         };
 
-        let target_idx = msg
+        let mut target_indexes = Vec::new();
+        if let Some(keys) = msg
             .reply_to_id
             .as_deref()
-            .and_then(|id| key_by_message_id.get(id))
-            .and_then(|key| index_by_key.get(key).copied())
-            .or_else(|| {
-                let quoted = msg.quoted_text.as_deref()?;
-                let parsed = parse_pr_review_message(quoted)?;
-                let key = (parsed.owner, parsed.url_repository, parsed.number);
-                index_by_key.get(&key).copied().or_else(|| {
-                    posts
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .find(|(_, post)| {
-                            post.url == parsed.url && post.timestamp_secs <= msg.timestamp_secs
-                        })
-                        .map(|(idx, _)| idx)
-                })
-            });
-
-        let Some(idx) = target_idx else {
-            continue;
-        };
-
-        let post = &mut posts[idx];
-        match decision {
-            DecisionKind::Approved => {
-                post.has_approved_reply = true;
-                post.status = ReviewStatus::Approved;
-                post.decision_by = Some(senders.resolve(msg));
+            .and_then(|id| keys_by_message_id.get(id))
+        {
+            for key in keys {
+                if let Some(idx) = index_by_key.get(key) {
+                    target_indexes.push(*idx);
+                }
             }
-            DecisionKind::ChangesRequested => {
-                post.has_changes_requested_reply = true;
-                post.status = ReviewStatus::ChangesRequested;
-                post.decision_by = Some(senders.resolve(msg));
+        }
+
+        if target_indexes.is_empty()
+            && let Some(quoted) = msg.quoted_text.as_deref()
+        {
+            for parsed in parse_pr_review_messages(quoted, false) {
+                let key = (parsed.owner, parsed.url_repository, parsed.number);
+                if let Some(idx) = index_by_key.get(&key) {
+                    target_indexes.push(*idx);
+                } else if let Some((idx, _)) = posts.iter().enumerate().rev().find(|(_, post)| {
+                    post.url == parsed.url && post.timestamp_secs <= msg.timestamp_secs
+                }) {
+                    target_indexes.push(idx);
+                }
+            }
+        }
+
+        target_indexes.sort_unstable();
+        target_indexes.dedup();
+
+        for idx in target_indexes {
+            let post = &mut posts[idx];
+            match decision {
+                DecisionKind::Approved => {
+                    post.has_approved_reply = true;
+                    post.status = ReviewStatus::Approved;
+                    post.decision_by = Some(senders.resolve(msg));
+                }
+                DecisionKind::ChangesRequested => {
+                    post.has_changes_requested_reply = true;
+                    post.status = ReviewStatus::ChangesRequested;
+                    post.decision_by = Some(senders.resolve(msg));
+                }
             }
         }
     }
@@ -719,42 +789,50 @@ mod tests {
         }
     }
 
+    fn own_msg(id: &str, sender: &str, ts: i64, text: &str) -> StoredGroupMessage {
+        let mut message = msg(id, sender, ts, text, None);
+        message.from_me = true;
+        message
+    }
+
+    fn parse_one(text: &str) -> Option<ParsedReviewRequest> {
+        parse_pr_review_messages(text, false).into_iter().next()
+    }
+
     #[test]
     fn parses_review_requests_without_mentions_and_without_header() {
         // the mention line is optional: the exact same message without any
         // @phone-number line must still appear in `vosh review`.
         let without_mentions = "*REQUEST FOR PR REVIEW*\n\n*surveys-page*\n\nhttps://github.com/introbotai/surveys-page/pull/11";
-        let parsed = parse_pr_review_message(without_mentions).expect("mentions are optional");
+        let parsed = parse_one(without_mentions).expect("mentions are optional");
         assert_eq!(parsed.repository, "surveys-page");
         assert_eq!(parsed.number, 11);
 
         // teammates sometimes skip the header entirely and post the bold repo
         // plus the PR link, still followed by the optional mention line.
         let headerless = "*cluster-admin*\n\nhttps://github.com/introbotai/cluster-admin/pull/416\n\n@919381882252";
-        let parsed = parse_pr_review_message(headerless).expect("header is optional with a repo");
+        let parsed = parse_one(headerless).expect("header is optional with a repo");
         assert_eq!(parsed.owner, "introbotai");
         assert_eq!(parsed.repository, "cluster-admin");
         assert_eq!(parsed.number, 416);
 
         // the header may appear after an introductory line.
         let header_later = "please review this\n\n*REQUEST FOR PR REVIEW*\n\n*zyntra*\n\nhttps://github.com/introbotai/zyntra/pull/14";
-        let parsed = parse_pr_review_message(header_later).expect("header can appear anywhere");
+        let parsed = parse_one(header_later).expect("header can appear anywhere");
         assert_eq!(parsed.repository, "zyntra");
         assert_eq!(parsed.number, 14);
 
-        // a bare PR link without the header or a bold repository is not a review
-        // request, so casual links are not pulled into the list.
-        assert!(
-            parse_pr_review_message("check https://github.com/introbotai/zyntra/pull/14").is_none()
-        );
+        // a casual PR link with no header, mention, or review wording is not a
+        // review request.
+        assert!(parse_one("check https://github.com/introbotai/zyntra/pull/14").is_none());
         // and neither is the approval reply text.
-        assert!(parse_pr_review_message(APPROVED_REPLY).is_none());
+        assert!(parse_one(APPROVED_REPLY).is_none());
     }
 
     #[test]
     fn parses_pr_review_messages_with_or_without_mentions_and_title() {
         let with_mentions = "*REQUEST FOR PR REVIEW*\n\n*surveys-page*\n\nhttps://github.com/introbotai/surveys-page/pull/11\n\n@919381882252 @919921318237";
-        let parsed = parse_pr_review_message(with_mentions).expect("should parse with mentions");
+        let parsed = parse_one(with_mentions).expect("should parse with mentions");
         assert_eq!(parsed.owner, "introbotai");
         assert_eq!(parsed.repository, "surveys-page");
         assert_eq!(parsed.number, 11);
@@ -765,17 +843,156 @@ mod tests {
 
         let without_mentions =
             "*REQUEST FOR PR REVIEW*\n\n*vosh*\n\nhttps://github.com/vsnthdev/vosh/pull/42";
-        let parsed =
-            parse_pr_review_message(without_mentions).expect("should parse without mentions");
+        let parsed = parse_one(without_mentions).expect("should parse without mentions");
         assert_eq!(parsed.repository, "vosh");
         assert_eq!(parsed.number, 42);
 
         let with_title = "*REQUEST FOR PR REVIEW*\n\n*surveys-page*\n\nAdded adaptive views\n\nhttps://github.com/introbotai/surveys-page/pull/12 ";
-        let parsed = parse_pr_review_message(with_title).expect("should parse with title");
+        let parsed = parse_one(with_title).expect("should parse with title");
         assert_eq!(parsed.number, 12);
 
         let unrelated = "Hey check out https://github.com/introbotai/surveys-page/pull/11";
-        assert!(parse_pr_review_message(unrelated).is_none());
+        assert!(parse_one(unrelated).is_none());
+    }
+
+    #[test]
+    fn recognizes_every_header_spelling_without_using_it_as_the_repository() {
+        // real messages use all of these spellings, with and without WhatsApp
+        // bold markers; none of them may leak into the repository column.
+        let messages = [
+            "*REQUEST FOR PR REVIEW*\n\n*cluster-admin*\n\nhttps://github.com/introbotai/cluster-admin/pull/416",
+            "*Request for PR Review*\n\n*cluster-admin*\n\nhttps://github.com/introbotai/cluster-admin/pull/416",
+            "*Request for PR review*\n\n*cluster-admin*\n\nhttps://github.com/introbotai/cluster-admin/pull/416",
+            "Request for PR review\n\ncluster-admin\n\nhttps://github.com/introbotai/cluster-admin/pull/416",
+            "REQUEST FOR PR REVIEW\n\nhttps://github.com/introbotai/cluster-admin/pull/416",
+        ];
+
+        for text in messages {
+            let parsed = parse_one(text).unwrap_or_else(|| panic!("should parse {text:?}"));
+            assert_eq!(
+                parsed.repository, "cluster-admin",
+                "the header must never be the repository: {text:?}"
+            );
+            assert_eq!(parsed.number, 416);
+        }
+    }
+
+    #[test]
+    fn accepts_bare_pr_links_from_teammates_and_every_link_in_one_message() {
+        // most review requests in the group are just a link plus an @mention.
+        let bare_link = "https://github.com/introbotai/api-deployments/pull/114\n\n@133947178631336 api-deployments: reduce XLSX download turn around time by 10x";
+        let parsed = parse_one(bare_link).expect("a bare link with a mention is a review request");
+        assert_eq!(parsed.repository, "api-deployments");
+        assert_eq!(parsed.number, 114);
+
+        // teammates also bundle several PR links into one message.
+        let bundled = "https://github.com/introbotai/api-deployments/pull/111\n\nhttps://github.com/introbotai/cluster-admin/pull/423\n\nCluster-admin: Add registration list download XLSX option\n\n@133947178631336";
+        let parsed = parse_pr_review_messages(bundled, false);
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|request| request.number)
+                .collect::<Vec<_>>(),
+            [111, 423],
+            "every PR in a bundled request must get its own row"
+        );
+
+        // links hidden behind ordinary prose still count when they read as a PR
+        // review request.
+        let prose = "GBB api PR - https://github.com/introbotai/api-gbb/pull/49/changes\nGBB frontend code - https://github.com/introbotai/gbb-rica";
+        let parsed = parse_one(prose).expect("PR wording counts as a review request");
+        assert_eq!(parsed.number, 49);
+
+        // our own bare "can we close this PR" notes are not review requests,
+        // but review requests we send with the template are.
+        let own_note = "@108525384667310 Can we close this PR as well: https://github.com/introbotai/gbb-5th-his/pull/24";
+        assert!(parse_pr_review_messages(own_note, true).is_empty());
+        let own_template =
+            "*REQUEST FOR PR REVIEW*\n\n*vosh*\n\nhttps://github.com/vsnthdev/vosh/pull/42";
+        assert_eq!(parse_pr_review_messages(own_template, true).len(), 1);
+
+        // decision messages that list PR links are replies, not requests.
+        let decision = "https://github.com/introbotai/api-exhibitors/pull/4\n\nCleared for merging ✅\n@113666611478614";
+        assert!(parse_pr_review_messages(decision, false).is_empty());
+    }
+
+    #[test]
+    fn collects_every_review_request_even_when_teammates_use_different_formats() {
+        let messages = vec![
+            msg(
+                "m1",
+                "Adarsh",
+                100,
+                "Request for PR review\n\ncluster-admin\n\nAdded Badges configuration tab\n\nhttps://github.com/introbotai/cluster-admin/pull/434",
+                None,
+            ),
+            msg(
+                "m2",
+                "Tanish",
+                200,
+                "https://github.com/introbotai/api-deployments/pull/114\n\n@133947178631336 api-deployments: reduce XLSX download turn around time by 10x",
+                None,
+            ),
+            msg(
+                "m3",
+                "Adarsh",
+                300,
+                "*Request for PR Review*\n\n*api-deployments*\n\nCreateQrScan routes\n\nhttps://github.com/introbotai/api-deployments/pull/103\n\n@133947178631336",
+                None,
+            ),
+            msg(
+                "m4",
+                "Tanish",
+                400,
+                "*REQUEST FOR PR REVIEW*\n\n*api-exhibitors*\n\nAdded power supply custom CSV export\n\nhttps://github.com/introbotai/api-exhibitors/pull/34",
+                None,
+            ),
+            // a later bare link for the same PR keeps one row with both targets.
+            msg(
+                "m5",
+                "Vasanth",
+                500,
+                "https://github.com/introbotai/cluster-admin/pull/434",
+                None,
+            ),
+            // a decision list must not reappear as a "to be reviewed" request.
+            msg(
+                "m6",
+                "Mayur",
+                600,
+                "https://github.com/introbotai/api-exhibitors/pull/4\n\nCleared for merging ✅",
+                None,
+            ),
+            // our own close request is not a review request either.
+            own_msg(
+                "m7",
+                "Vasanth",
+                700,
+                "@108525384667310 Can we close this PR as well: https://github.com/introbotai/gbb-5th-his/pull/24",
+            ),
+        ];
+
+        let posts = collect_review_posts(&messages, &SenderDirectory::default());
+        assert_eq!(
+            posts.iter().map(|post| post.number).collect::<Vec<_>>(),
+            [434, 34, 103, 114],
+            "every distinct PR review request should have its own row"
+        );
+
+        let cluster_admin = posts
+            .iter()
+            .find(|post| post.number == 434)
+            .expect("plain-header request present");
+        assert_eq!(
+            cluster_admin.repository, "cluster-admin",
+            "the header line must not be used as the repository"
+        );
+        assert_eq!(cluster_admin.targets.len(), 2);
+        assert!(
+            posts
+                .iter()
+                .all(|post| post.status == ReviewStatus::ToBeReviewed)
+        );
     }
 
     #[test]

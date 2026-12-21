@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use whatsapp_rust::buffa::Message as _;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::types::events::LazyHistorySync;
 use whatsapp_rust::wacore_binary::JidExt;
@@ -159,16 +158,25 @@ impl MessageStore {
         items
     }
 
-    pub fn oldest_for_chat(&self, chat_jid: &str) -> Option<StoredGroupMessage> {
-        self.messages
-            .values()
-            .filter(|msg| msg.chat_jid == chat_jid && msg.timestamp_secs > 0 && !msg.id.is_empty())
-            .min_by(|a, b| {
-                a.timestamp_secs
-                    .cmp(&b.timestamp_secs)
-                    .then_with(|| a.id.cmp(&b.id))
-            })
-            .cloned()
+    /// The newest pair of consecutive messages whose timestamps are more than
+    /// `threshold_secs` apart, returned as `(older, newer)`. Used to request the
+    /// messages missing from a recent gap from the primary phone.
+    pub fn recent_gap(
+        &self,
+        chat_jid: &str,
+        threshold_secs: i64,
+    ) -> Option<(StoredGroupMessage, StoredGroupMessage)> {
+        let messages: Vec<StoredGroupMessage> = self
+            .messages_for_chat(chat_jid)
+            .into_iter()
+            .filter(|message| message.timestamp_secs > 0 && !message.id.is_empty())
+            .collect();
+        messages.windows(2).rev().find_map(|pair| {
+            let gap = pair[1]
+                .timestamp_secs
+                .saturating_sub(pair[0].timestamp_secs);
+            (gap > threshold_secs).then(|| (pair[0].clone(), pair[1].clone()))
+        })
     }
 }
 
@@ -255,7 +263,7 @@ pub fn extract_mutation_from_inbound(inbound: &InboundMessage) -> Option<Message
         sender_alt_jid,
         push_name,
         from_me: inbound.info.source.is_from_me,
-        timestamp_secs: inbound.info.timestamp.timestamp(),
+        timestamp_secs: inbound.info.timestamp.as_secs(),
         text,
         reply_to_id,
         quoted_text,
@@ -472,25 +480,30 @@ mod tests {
     }
 
     #[test]
-    fn message_store_round_trips_edits_and_finds_oldest_anchor() {
+    fn message_store_round_trips_edits_and_detects_recent_gaps() {
         let dir = std::env::temp_dir().join(format!("vosh-msgs-test-{}", rand::random::<u64>()));
         let path = dir.join("group_messages.json");
 
         let mut store = MessageStore::default();
         assert!(store.upsert(sample_message("m2", 200, "second", None)));
         assert!(store.upsert(sample_message("m1", 100, "first", None)));
+        assert!(store.upsert(sample_message("m3", 500, "third", None)));
         assert!(store.apply_edit("1203630001@g.us", "m2", "second edited".to_string()));
         store.save_if_dirty(&path).unwrap();
 
         let reloaded = MessageStore::load(&path);
         let list = reloaded.messages_for_chat("1203630001@g.us");
-        assert_eq!(list.len(), 2);
+        assert_eq!(list.len(), 3);
         assert_eq!(list[0].id, "m1");
         assert_eq!(list[1].text, "second edited");
-        assert_eq!(
-            reloaded.oldest_for_chat("1203630001@g.us").unwrap().id,
-            "m1"
-        );
+        assert_eq!(list[2].id, "m3");
+
+        let (older, newer) = reloaded
+            .recent_gap("1203630001@g.us", 50)
+            .expect("the newest gap between consecutive messages is detected");
+        assert_eq!(older.id, "m2");
+        assert_eq!(newer.id, "m3");
+        assert!(reloaded.recent_gap("1203630001@g.us", 400).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -499,9 +512,10 @@ mod tests {
     fn extracts_reply_stanza_id_and_quoted_text_from_extended_text() {
         let mut ctx = wa::ContextInfo::default();
         ctx.stanza_id = Some("PR_MSG_1".to_string());
-        ctx.quoted_message = whatsapp_rust::buffa::MessageField::some(wa::Message::text(
-            "*REQUEST FOR PR REVIEW*\n\n*vosh*\n\nhttps://github.com/introbotai/vosh/pull/1",
-        ));
+        ctx.quoted_message =
+            whatsapp_rust::waproto::protobuf::MessageField::some(wa::Message::text(
+                "*REQUEST FOR PR REVIEW*\n\n*vosh*\n\nhttps://github.com/introbotai/vosh/pull/1",
+            ));
         let msg = wa::Message::text_with_context("Cleared for merging ✅", ctx);
         let (reply_to, quoted) = extract_reply_context(&msg);
 

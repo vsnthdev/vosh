@@ -25,12 +25,12 @@ tui-input = "0.15"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 ureq = { version = "3.5.2", features = ["json"] }
-whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "7e5c198e1a25ea405faa7a69a47bc727ea15484c", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "tokio-native", "ureq-client"] }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "8574c261646cdfce780f0bb8a67dd592291852d2", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "tokio-native", "ureq-client", "aws-lc-rs"] }
 
 # macOS ships system libsqlite3; bundle SQLite only on Linux/Windows so macOS
 # skips compiling the 250k-line sqlite3.c amalgamation from source.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "7e5c198e1a25ea405faa7a69a47bc727ea15484c", default-features = false, features = ["sqlite-storage-bundled"] }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "8574c261646cdfce780f0bb8a67dd592291852d2", default-features = false, features = ["sqlite-storage-bundled"] }
 
 [profile.release]
 opt-level = 2
